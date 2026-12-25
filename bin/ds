@@ -4,7 +4,7 @@
 import argparse, contextlib, curses, json, os, shlex, shutil, signal, subprocess, sys, threading, time, unicodedata
 from itertools import accumulate
 
-from ds_open import account_app, codex_app, opener, own_profile, transfer, window
+from ds_open import account_app, codex_app, opener, own_profile, tmux_session, transfer, window
 from ds_sessions import LOCAL, PROBE, WEEK, age, block, collect, member, names, namer, order, project, ranked, read_json, signed_in
 from ds_usage import FRESH, PLAN, claude_usage, codex_usage, keep, lasting, usage
 
@@ -769,11 +769,16 @@ def tui(screen, agent, mode):
         # Right, Enter or a second click opens the session in a new window; risky cases ask twice.
         if go and current and fold is None:
             plan = opener(current)
+            inside = not isinstance(plan, str) and "argv" in plan and os.environ.get("TMUX")
 
             if isinstance(plan, str):
                 notice = plan
+            elif inside and tmux_session(current):
+                notice = "back in its tmux session"
             elif plan["warn"] and primed != current["id"]:
                 notice, armed = f"{plan['warn']}  -  press again to open it anyway", current["id"]
+            elif inside:
+                notice = f"opened in tmux session {tmux_session(current, plan)}"
             elif sys.platform != "darwin" or os.environ.get("SSH_CONNECTION") or not shutil.which("open"):
                 launch(plan) if "argv" in plan else None
                 notice = "" if "argv" in plan else "this session lives in a desktop app; open it on the Mac"

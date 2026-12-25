@@ -236,6 +236,27 @@ def transfer(row, label, name):
     return dict(go=codex_app(home, link(row)), where=f"the Codex app as {label}" + reach(home, row), warn="")
 
 
+# Inside tmux a CLI gets a tmux session of its own: the client moves to it and comes back here
+# when the CLI ends. With no plan it only goes to that session if it is already open.
+def tmux_session(row, plan=None):
+
+    name = "ds-" + (re.sub(r"[^\w-]+", "-", row["title"]).strip("-")[:20] or "session") + "-" + row["id"][:4]
+
+    if subprocess.run(["tmux", "has-session", "-t", "=" + name], capture_output=True).returncode:
+        if not plan:
+            return ""
+
+        here = subprocess.run(["tmux", "display-message", "-p", "#S"], capture_output=True, text=True).stdout.strip()
+        inner = shlex.join((["env", *[f"{key}={value}" for key, value in plan["env"].items()]] if plan["env"] else []) + plan["argv"])
+        # The "=" is quoted on its own: zsh would take a bare =name for a command to look up.
+        after = f"|| {{ echo 'ds: ended with an error; press Enter'; read line; }}; tmux switch-client -t '='{shlex.quote(here)}"
+        subprocess.run(["tmux", "new-session", "-d", "-s", name, *(["-c", plan["cwd"]] if plan["cwd"] else []), f"{inner} {after}"], check=False)
+
+    subprocess.run(["tmux", "switch-client", "-t", "=" + name], check=False)
+
+    return name
+
+
 # A CLI opens in a new Terminal window on the right half of the screen, started from a throwaway
 # .command file (no automation permission); it closes itself when the CLI ends cleanly.
 def window(plan):
