@@ -1,711 +1,26 @@
 #!/usr/bin/env python3
 """ds: Codex and Claude Code sessions across apps, hosts and accounts."""
 
-import argparse
-import calendar
-import contextlib
-import curses
-import json
-import os
-import re
-import select
-import shlex
-import shutil
-import signal
-import socket
-import sqlite3
-import subprocess
-import sys
-import threading
-import time
-import unicodedata
+import argparse, contextlib, curses, json, os, shlex, shutil, signal, subprocess, sys, threading, time, unicodedata
 from itertools import accumulate
-from pathlib import Path
-from urllib.parse import quote
 
-HOME = Path.home()
-LOCAL = socket.gethostname().split(".")[0]
-UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-CODEX_VIA = {"Codex Desktop": "App", "codex_work_desktop": "App", "codex_vscode": "VS Code", "codex_cli_rs": "CLI"}
-CLAUDE_VIA = {"claude-desktop": "App", "claude-vscode": "VS Code", "cli": "CLI"}
-# The Claude usage check runs from its own folder, so its short-lived process can be told apart.
-PROBE = HOME / ".cache/ds"
+from ds_open import account_app, codex_app, opener, own_profile, transfer, window
+from ds_sessions import LOCAL, PROBE, WEEK, age, block, collect, member, names, namer, order, project, ranked, read_json, signed_in
+from ds_usage import FRESH, PLAN, claude_usage, codex_usage, keep, lasting, usage
+
 SORTS = ("agent", "newest", "app")
-DAY, WEEK = 86400, 604800
 # 256-color value first, 8-color fallback second.
 COLORS = dict(Codex=(114, 2), Claude=(209, 3), vscode=(111, 4), cli=(179, 3), remote=(80, 6),
               busy=(46, 2), dim=(244, -1), faint=(240, -1), project=(146, 6), warm=(179, 3), hot=(203, 1))
 ACCOUNT_COLORS = ((176, 5), (215, 3), (117, 6), (150, 2), (210, 1), (147, 4))
 BAND = 237
-# Codex ships its CLI inside the desktop app when it is not on PATH.
-CODEX_APPS = ("/Applications/ChatGPT.app", "/Applications/Codex.app")
-CODEX_BINS = ("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
-              "/Applications/Codex.app/Contents/Resources/codex-cli/bin/codex")
-
-
-def loads(text):
-    try:
-        return json.loads(text)
-    except (TypeError, ValueError):
-        return {}
-
-
-def read_json(path):
-    try:
-        return loads(path.read_text())
-    except OSError:
-        return {}
-
-
-def query(path, sql):
-    if not path.is_file():
-        return []
-    try:
-        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.3)) as db:
-            return db.execute(sql).fetchall()
-    except sqlite3.Error:
-        return []
-
-
-# Account names stay outside the repo: {"<account id or its first 8 chars>": "Name"}.
-def names():
-    data = read_json(HOME / ".config/ds/accounts.json")
-    return {str(key): value for key, value in data.items() if isinstance(value, str)} if isinstance(data, dict) else {}
-
-
-def namer():
-    known = names()
-    return lambda account: known.get(account) or known.get(account[:8]) or account[:8]
-
-
-# Rank the accounts that touched a thread: last activity (ms) > creator (1) > any mention (0).
-def codex_touches(root):
-    seen = {}
-    state = query(root / ".codex-global-state.sqlite",
-                  "SELECT scope, key, value FROM settings WHERE scope LIKE 'electron-owner-atoms:%'")
-    owner = {scope: loads(value).get("accountId") for scope, key, value in state
-             if key == "local-document-identity" and isinstance(loads(value), dict)}
-    for scope, key, value in state:
-        account = owner.get(scope)
-        if not account:
-            continue
-        times = {}
-        if key == "thread-user-activity-times-v1":
-            for pair, ms in (loads(value) or {}).items():
-                pair = loads(pair)
-                if isinstance(pair, list) and len(pair) == 2:
-                    times[pair[1]] = ms
-        for tid in {*UUID.findall(key), *UUID.findall(str(value)), *times}:
-            hit = seen.setdefault(tid, {})
-            hit[account] = max(hit.get(account, 0), times.get(tid, 0))
-    for tid, account in query(root / "state_5.sqlite",
-                              "SELECT id, creator_account_id FROM threads WHERE creator_account_id IS NOT NULL"):
-        hit = seen.setdefault(tid, {})
-        hit[account] = max(hit.get(account, 0), 1)
-    return seen
-
-
-def profiles():
-    return [("default", HOME / ".codex")] + [(p.parent.name, p) for p in sorted(HOME.glob(".codex-profiles/*/codex"))]
-
-
-# Only the account id is taken from auth.json; tokens are never kept or shown.
-def signed_in(root):
-    auth = read_json(root / "auth.json")
-    return (auth.get("tokens") or {}).get("account_id") if isinstance(auth, dict) else None
-
-
-# One row per Codex thread, merged across profiles and SSH aliases of the same host.
-def codex(name):
-    rows, touched, hidden, busy = {}, {}, set(), set()
-    for profile, root in profiles():
-        for tid, hit in codex_touches(root).items():
-            mine = touched.setdefault(tid, {})
-            for account, rank in hit.items():
-                mine[account] = max(mine.get(account, 0), rank)
-        local = query(root / "state_5.sqlite", """
-            SELECT id, COALESCE(NULLIF(name, ''), NULLIF(preview, ''), 'Untitled'), cwd, originator,
-                   updated_at, source, 'local', archived OR attached_thread_parent_id IS NOT NULL, COALESCE(name, '') != ''
-            FROM threads""")
-        hidden |= {row[0] for row in local if row[7]}
-        signed = signed_in(root)
-        listed = query(root / "sqlite/codex.db", """
-            SELECT thread_id, display_title, cwd, originator, source_updated_at, source_kind, host_id, 0, 0
-            FROM local_thread_catalog WHERE missing_candidate = 0 AND source_kind != 'chatgpt'""")
-        # The newest turn still in progress within six hours counts as busy.
-        busy |= {row[0] for row in query(root / "thread_history_1.sqlite", f"""
-            SELECT thread_id FROM thread_turns t
-            WHERE status = 'inProgress' AND started_at > {time.time() - 21600:.0f}
-              AND rollout_ordinal = (SELECT MAX(rollout_ordinal) FROM thread_turns WHERE thread_id = t.thread_id)""")}
-        for tid, title, cwd, origin, updated, source, host, _, named in local + listed:
-            row = rows.setdefault(tid, dict(id=tid, agent="Codex", via="-", hosts=[], profiles=[], homes=[],
-                                            updated=0, title="Untitled", cwd=None, state="", pid=None, named=(-1, 0)))
-            machine = LOCAL if host == "local" else host.split(":", 1)[-1]
-            if machine not in row["hosts"]:
-                row["hosts"].append(machine)
-                row.setdefault("link", "" if host == "local" else host)
-            if profile not in row["profiles"]:
-                row["profiles"].append(profile)
-            via = CODEX_VIA.get(origin) or ("CLI" if source == "cli" else None)
-            if via:
-                row["via"] = via
-            if (updated or 0) >= row["updated"]:
-                row.update(cwd=cwd or row["cwd"], updated=updated or 0)
-            # A name given in one profile beats the first words of the thread shown by a copy elsewhere.
-            if title and (named, updated or 0) >= row["named"]:
-                row.update(title=title, named=(named, updated or 0))
-        # Each profile keeps its own copy of a thread, and the copies drift apart: note every one.
-        for item in local:
-            rows[item[0]]["homes"].append((profile, str(root), name(signed) if signed else "", item[4] or 0))
-    for tid in hidden:
-        rows.pop(tid, None)
-    for tid, row in rows.items():
-        hit = touched.get(tid, {})
-        row["accounts"] = [name(a) for a in sorted(hit, key=lambda a: -hit[a])]
-        # Driven from the desktop app around its last update: show App, wherever it was started.
-        row["made"] = row["via"]
-        if row["updated"] and max(hit.values(), default=0) / 1000 >= row["updated"] - 10800:
-            row["via"] = "App"
-        row["host"] = row["hosts"][0]
-        row["state"] = "busy" if tid in busy else ""
-    return list(rows.values())
-
-
-# Rate-limit snapshots near the end of a Codex session log: [(time, limits)]. Nothing else is read from it.
-TAILS = {}
-
-
-def snapshots(path):
-    try:
-        stat = os.stat(path)
-    except (OSError, TypeError):
-        return []
-    key = (stat.st_size, stat.st_mtime)
-    if TAILS.get(path, (None,))[0] != key:
-        found = []
-        with open(path, "rb") as log:
-            log.seek(max(0, stat.st_size - 1_000_000))
-            for line in log.read().decode("utf-8", "ignore").splitlines():
-                if '"token_count"' not in line or '"rate_limits":{' not in line or len(line) > 20000:
-                    continue
-                event = loads(line)
-                limits = (event.get("payload") or {}).get("rate_limits") if isinstance(event, dict) else None
-                try:
-                    at = calendar.timegm(time.strptime(str(event["timestamp"])[:19], "%Y-%m-%dT%H:%M:%S"))
-                except (KeyError, TypeError, ValueError):
-                    continue
-                if isinstance(limits, dict):
-                    found.append((at, limits))
-        TAILS[path] = (key, found)
-    return TAILS[path][1]
-
-
-# Usage per Codex account. The turn right after an account's last activity on a thread shows which
-# limit is its own (plan and reset time); the newest reading of that limit in any local log is shown.
-def usage(name):
-    found, signed, readings, mine = {}, {}, {}, {}
-    for _, root in profiles():
-        signed.update({name(signed_in(root)): "Codex"} if signed_in(root) else {})
-        logs = dict(query(root / "state_5.sqlite", "SELECT id, rollout_path FROM threads WHERE rollout_path IS NOT NULL"))
-        state = query(root / ".codex-global-state.sqlite", """SELECT scope, key, value FROM settings
-                      WHERE key IN ('local-document-identity', 'thread-user-activity-times-v1')""")
-        owner = {scope: loads(value).get("accountId") for scope, key, value in state
-                 if key == "local-document-identity" and isinstance(loads(value), dict)}
-        seen = []
-        for scope, key, value in state:
-            for pair, ms in (loads(value) or {}).items() if key.startswith("thread") and owner.get(scope) else []:
-                pair = loads(pair)
-                if isinstance(pair, list) and len(pair) == 2 and isinstance(ms, (int, float)):
-                    seen.append((ms / 1000, owner[scope], pair[1]))
-        for path in logs.values():
-            readings[path] = snapshots(path)
-        for start, who, tid in sorted(seen, reverse=True):
-            if tid not in logs or mine.get(who, (0,))[0] >= start:
-                continue
-            end = min([at for at, other, thread in seen if thread == tid and other != who and at > start],
-                      default=start + 1800)
-            first = next((limits for at, limits in readings[logs[tid]] if start - 60 <= at < min(end, start + 1800)), None)
-            if first:
-                mine[who] = (start, limit_id(first))
-    # What the logs show is merged into the kept readings, so an account's card stays after its
-    # log scrolls on; a live reading for the signed-in account is simply the newest one.
-    for who, (_, key) in mine.items():
-        hits = [(at, limits) for found_in in readings.values() for at, limits in found_in if limit_id(limits) == key]
-        at, limits = max(hits, key=lambda hit: hit[0])
-        if at > (LIVE.get(who) or {}).get("at", 0):
-            LIVE[who] = dict(at=at, limits=limits)
-    for who, live in LIVE.items():
-        if isinstance(live, dict) and isinstance(live.get("limits"), dict):
-            found[name(who)] = dict(agent="Codex", at=live.get("at", 0), windows=spans(live["limits"]))
-    # Claude: the CLI's own reading for the default install; elsewhere the app's last usage sample
-    # (5-hour and weekly percent, no reset time).
-    for data, conf, note in claude_homes():
-        who = read_json(note).get("oauthAccount") or {}
-        if not who.get("accountUuid"):
-            continue
-        signed[name(who["accountUuid"])] = "Claude"
-        history = read_json(data / "plan-usage-history.json")
-        samples = [one for one in (history.get("samples") if isinstance(history, dict) else None) or []
-                   if isinstance(one, dict) and one.get("org") == who.get("organizationUuid") and one.get("t")]
-        if conf == HOME / ".claude" and PLAN:
-            found[name(who["accountUuid"])] = dict(PLAN, agent="Claude")
-        elif samples:
-            last = max(samples, key=lambda one: one["t"])
-            found[name(who["accountUuid"])] = dict(agent="Claude", at=last["t"] / 1000, windows=[
-                dict(label=label, share=float(last["u"][key]), resets=None)
-                for key, label in (("fh", "5h"), ("sd", "week")) if key in (last.get("u") or {})])
-    return found, signed
-
-
-def spans(limits):
-    found = []
-    for window in (limits.get("primary"), limits.get("secondary")):
-        if isinstance(window, dict):
-            minutes = window.get("window_minutes", window.get("windowDurationMins"))
-            found.append(dict(label={10080: "week", 300: "5h"}.get(minutes, f"{minutes}m"),
-                              share=float(window.get("used_percent", window.get("usedPercent")) or 0),
-                              resets=window.get("resets_at", window.get("resetsAt"))))
-    return found
-
-
-# Live Codex limits per account, asked from each profile's own app-server (no token is read here)
-# and kept on disk, so an account's reading stays known after it signs out.
-LIVE = {}
-
-
-def codex_usage():
-    binary = codex_bin()
-    for _, root in profiles() if binary else []:
-        try:
-            PROBE.mkdir(parents=True, exist_ok=True)
-            server = subprocess.Popen([binary, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                      stderr=subprocess.DEVNULL, text=True, cwd=PROBE,
-                                      env={**os.environ, "CODEX_HOME": str(root)})
-        except OSError:
-            continue
-
-        def send(message):
-            server.stdin.write(json.dumps(message) + "\n")
-            server.stdin.flush()
-
-        try:
-            send({"id": 0, "method": "initialize", "params": {"clientInfo": {"name": "ds", "version": "1"}}})
-            deadline = time.time() + 30
-            while time.time() < deadline:
-                if not select.select([server.stdout], [], [], 0.5)[0]:
-                    continue
-                line = server.stdout.readline()
-                reply = loads(line) if line else None
-                if not isinstance(reply, dict):
-                    break
-                if reply.get("id") == 0:
-                    send({"method": "initialized"})
-                    send({"id": 1, "method": "account/rateLimits/read"})
-                elif reply.get("id") == 1:
-                    result = reply.get("result") or {}
-                    if result.get("accountId") and isinstance(result.get("rateLimits"), dict):
-                        LIVE[result["accountId"]] = dict(at=time.time(), limits=result["rateLimits"])
-                        FRESH.set()
-                    break
-        except (OSError, ValueError):
-            pass
-        finally:
-            with contextlib.suppress(OSError, subprocess.SubprocessError):
-                server.stdin.close()
-                server.wait(3)
-            if server.poll() is None:
-                server.kill()
-    keep()
-
-
-# Readings are merged with the ones on disk before saving, newest per account, so a second ds
-# running at the same time never drops an account the first one knew.
-def keep():
-    saved = read_json(PROBE / "codex-limits.json")
-    for who, one in saved.items() if isinstance(saved, dict) else []:
-        if isinstance(one, dict) and one.get("at", 0) > (LIVE.get(who) or {}).get("at", 0):
-            LIVE[who] = one
-    with contextlib.suppress(OSError):
-        PROBE.mkdir(parents=True, exist_ok=True)
-        (PROBE / "codex-limits.json").write_text(json.dumps(LIVE))
-
-
-# Claude plan usage comes from the CLI's own /usage (no model call, no token handling here).
-# The last reading is kept on disk so it shows at once on the next start.
-PLAN, FRESH = {}, threading.Event()
-
-
-def claude_usage():
-    try:
-        PROBE.mkdir(parents=True, exist_ok=True)
-        reply = subprocess.run(["claude", "-p", "/usage", "--no-session-persistence", "--strict-mcp-config",
-                                "--output-format", "json"], capture_output=True, text=True, timeout=60,
-                               stdin=subprocess.DEVNULL, cwd=PROBE).stdout
-    except (OSError, subprocess.SubprocessError):
-        return
-    reply = loads(reply)
-    text = str(reply.get("result") or "") if isinstance(reply, dict) else ""
-    windows = [dict(label=re.sub(r"^week \((.+)\)$", r"\1 week", label.replace(" (all models)", "").replace("session", "5h")),
-                    share=float(share), resets=moment(rest))
-               for label, share, rest in re.findall(r"^Current (.+?): (\d+)% used(.*)$", text, re.M)]
-    if windows:
-        PLAN.update(at=time.time(), windows=windows)
-        FRESH.set()
-        with contextlib.suppress(OSError):
-            (PROBE / "claude-usage.json").write_text(json.dumps(PLAN))
-
-
-# "resets Dec 23 at 11pm" or "resets 3:59pm", in local time -> epoch seconds.
-def moment(text):
-    hit = re.search(r"resets (?:([A-Z][a-z]{2}) (\d{1,2}) at )?(\d{1,2})(?::(\d{2}))?\s*(am|pm)", text)
-    if not hit:
-        return None
-    month, day, hour, minute, half = hit.groups()
-    now = time.localtime()
-    clock = (int(hour) % 12 + 12 * (half == "pm"), int(minute or 0), 0, 0, 0, -1)
-    if not month:
-        when = time.mktime((now.tm_year, now.tm_mon, now.tm_mday, *clock))
-        return when if when > time.time() else when + DAY
-    try:
-        when = time.mktime((now.tm_year, time.strptime(month, "%b").tm_mon, int(day), *clock))
-    except ValueError:
-        return None
-    return when if when > time.time() - DAY else time.mktime((now.tm_year + 1, time.strptime(month, "%b").tm_mon, int(day), *clock))
-
-
-def limit_id(limits):
-    return limits.get("plan_type"), (limits.get("primary") or {}).get("resets_at")
-
-
-def lasting(seconds):
-    days, hours, minutes = int(seconds // DAY), int(seconds % DAY // 3600), int(seconds % 3600 // 60)
-    return f"{days}d {hours}h" if days else f"{hours}h {minutes}m" if hours else f"{minutes}m"
-
-
-def alive(pid):
-    try:
-        os.kill(pid, 0)
-    except PermissionError:
-        return True
-    except (OSError, TypeError):
-        return False
-    return True
-
-
-# Claude installs as (app data, CLI config, CLI state file): the default one, then extra
-# profiles kept at ~/.claude-profiles/<name>/{desktop,claude} for a second signed-in app.
-def claude_homes():
-    homes = [(HOME / "Library/Application Support/Claude", HOME / ".claude", HOME / ".claude.json")]
-    return homes + [(p / "desktop", p / "claude", p / "claude/.claude.json") for p in sorted(HOME.glob(".claude-profiles/*"))]
-
-
-# Desktop sessions come from the app's metadata; live state, VS Code and CLI from the process registry.
-def claude(name):
-    rows, by_cli, seats = {}, {}, {}
-    for data, conf, note in claude_homes():
-        home = None if conf == HOME / ".claude" else str(conf)
-        me = (read_json(note).get("oauthAccount") or {}).get("accountUuid")
-        for path in (data / "claude-code-sessions").glob("*/*/local_*.json"):
-            meta = read_json(path)
-            if not meta.get("sessionId") or meta.get("isArchived") or meta.get("transcriptUnavailable"):
-                continue
-            host = ((meta.get("sshConfig") or {}).get("sshHost")
-                    or (meta.get("remoteTarget") or {}).get("sshHost") or LOCAL)
-            row = dict(id=meta.get("cliSessionId") or meta["sessionId"], agent="Claude", via="App", host=host,
-                       hosts=[host], title=meta.get("title") or "Untitled", cwd=meta.get("cwd"), state="",
-                       pid=None, profiles=[], accounts=[name(path.parent.parent.name)], home=home,
-                       app=meta["sessionId"],
-                       updated=(meta.get("lastActivityAt") or meta.get("createdAt") or 0) / 1000)
-            # Only the install signed in as a record's account can show it: note where each account has it.
-            if path.parent.parent.name == me:
-                seats[meta["sessionId"], row["accounts"][0]] = home
-            # A session copied between accounts or profiles keeps the record that was used last.
-            if rows.get(meta["sessionId"], {"updated": -1})["updated"] < row["updated"]:
-                rows[meta["sessionId"]] = by_cli[row["id"]] = row
-        for path in (conf / "sessions").glob("*.json"):
-            meta = read_json(path)
-            sid = meta.get("sessionId")
-            if not sid or not alive(meta.get("pid")) or meta.get("cwd") == str(PROBE):
-                continue
-            via = CLAUDE_VIA.get(meta.get("entrypoint"), "-")
-            row = rows.get(meta.get("hostSessionId")) or by_cli.get(sid)
-            if not row:
-                row = rows[sid] = dict(id=sid, agent="Claude", via=via, host=LOCAL, hosts=[LOCAL], title="Untitled",
-                                       cwd=meta.get("cwd"), updated=0, profiles=[], home=home,
-                                       accounts=[name(me)] if me else [])
-            if via != "App" or row["title"] == "Untitled":
-                row.update(via=via, title=meta.get("name") or row["title"])
-            # A running session is being used by whoever this install is signed in as.
-            if me:
-                row["accounts"] = [name(me)] + [other for other in row["accounts"] if other != name(me)]
-            row.update(state=meta.get("status") or "idle", pid=meta.get("pid"),
-                       updated=max(row["updated"], (meta.get("updatedAt") or 0) / 1000))
-    # An app session opens in the app of the account shown on its row, when that app has its record.
-    for row in rows.values():
-        key = (row.get("app"), member(row))
-        row["own"] = key in seats
-        if row["own"]:
-            row["home"] = seats[key]
-    return list(rows.values())
-
-
-def collect():
-    name = namer()
-    rows = codex(name) + claude(name)
-    for row in rows:
-        row["title"] = " ".join(str(row["title"]).split()) or "Untitled"
-    return rows
-
-
-# The account that used a session last.
-def member(row):
-    return row["accounts"][0] if row["accounts"] else "-"
-
-
-# Accounts of one agent share its sessions, so blocks go by agent; VS Code keeps its own list.
-def block(row):
-    return row["agent"] + (" · VS Code" if row["via"] == "VS Code" else "")
-
-
-def project(row):
-    path = Path(row["cwd"]) if row["cwd"] else None
-    return path.name if path and path not in (HOME, HOME / "ORIG") and path.name else ""
-
-
-def age(stamp, now):
-    seconds = now - stamp
-    if not stamp:
-        return "-"
-    for limit, unit, label in ((60, 1, "now"), (3600, 60, "m"), (86400, 3600, "h"), (604800, 86400, "d")):
-        if seconds < limit:
-            return label if unit == 1 else f"{int(seconds // unit)}{label}"
-    return time.strftime("%m/%d", time.localtime(stamp))
-
-
-# Blocks (or accounts) with the most sessions used lately come first: last day, then week, then newest.
-def ranked(rows, now, label=block):
-    score = {}
-    for row in rows:
-        day, week, last = score.get(label(row), (0, 0, 0))
-        gap = now - row["updated"]
-        score[label(row)] = (day + (gap < DAY), week + (gap < WEEK), max(last, row["updated"]))
-    return sorted(score, key=lambda one: (one == "-", *(-value for value in score[one])))
-
-
-def order(rows, mode):
-    rank = {label: place for place, label in enumerate(ranked(rows, time.time()))}
-    keys = {"newest": lambda r: -r["updated"],
-            "app": lambda r: (r["agent"], r["via"], r["host"], -r["updated"]),
-            "agent": lambda r: (rank[block(r)], -r["updated"])}
-    return sorted(rows, key=keys[mode])
-
-
-# Where a session opens: its own app when it lives there (a link the app understands), else its
-# CLI. Returns a dict with "url" or "argv", or a string saying why it cannot be opened.
-def opener(row):
-    here = row["cwd"] if row["cwd"] and os.path.isdir(row["cwd"]) else None
-    want = member(row)
-    if row["agent"] == "Claude" and row["via"] == "App" and re.fullmatch(r"local_[A-Za-z0-9-]{1,64}", row.get("app") or ""):
-        go = claude_app(row.get("home"), f"claude://code/continue?session={row['app']}")
-        if go:
-            return dict(go=go, where=f"the Claude app as {want}",
-                        warn="" if row.get("own") else f"no Claude app signed in as {want} has this session; it may not show")
-    # Codex: the account on the row picks the profile. Nobody signed in as it: the copy used last, asked twice.
-    home, who, nag = None, want, ""
-    if row["agent"] == "Codex":
-        home = seat(row, want, namer()) if want != "-" else None
-        if isinstance(home, str):
-            return home
-        if not home:
-            newest = max(row.get("homes") or [("", "", "", 0)], key=lambda one: one[3])[1]
-            home = Path(newest or dict(profiles()).get((row["profiles"] or ["default"])[0], HOME / ".codex"))
-            who = namer()(signed_in(home)) if signed_in(home) else "nobody"
-            nag = f"nobody is signed in as {want}; this opens it as {who}" if want != "-" else ""
-        if row["via"] in ("App", "-"):
-            go = codex_app(home, link(row))
-            if go:
-                return dict(go=go, where=f"the Codex app as {who}" + reach(home, row), warn=nag)
-    # A CLI copy of a session that is running somewhere else would be a second, separate copy.
-    warn = (f"still running here (pid {row['pid']}); this starts a second copy" if row.get("pid") else
-            "a turn is running in the app; this starts a second copy" if row["state"] == "busy" else nag)
-    argv = ["claude", "--resume", row["id"]] if row["agent"] == "Claude" else ["codex", "resume", row["id"]]
-    if row["id"].startswith("local_"):
-        return "this session has no CLI id to resume"
-    # Remote: the same command in a login shell on that host, so its PATH and its sign-in apply.
-    if row["host"] != LOCAL:
-        go = f"cd {shlex.quote(row['cwd'])} && " if row["cwd"] else ""
-        return dict(argv=["ssh", "-t", row["host"], f'{go}exec "$SHELL" -lic {shlex.quote(shlex.join(argv))}'],
-                    cwd=None, env={}, warn=warn)
-    if row["agent"] == "Claude":
-        argv[0] = shutil.which("claude")
-        if not argv[0] or not here:
-            return f"folder is gone: {row['cwd']}" if argv[0] else "claude CLI not found"
-        return dict(argv=argv, cwd=here, env={"CLAUDE_CONFIG_DIR": row["home"]} if row.get("home") else {}, warn=warn)
-    argv[0] = codex_bin()
-    if not argv[0] or not row.get("homes"):
-        return "codex CLI not found" if not argv[0] else "no local copy of this thread"
-    return dict(argv=argv, cwd=here, env={"CODEX_HOME": str(home)}, warn=warn)
-
-
-# The Codex CLI: on PATH, else the one shipped inside the desktop app (which may have been renamed).
-def codex_bin():
-    inside = "Contents/Resources/codex-cli/bin/codex"
-    apps = [app_for(HOME / ".codex", CODEX_APPS), *CODEX_APPS]
-    return shutil.which("codex") or next((path for path in [*[os.path.join(app, inside) for app in apps if app], *CODEX_BINS]
-                                          if os.access(path, os.X_OK)), None)
-
-
-# The app bundle that serves a profile, from ~/.config/ds/apps.json (see README). An app update
-# drops a copy's badge icon; it is put back here.
-def app_for(home, fallbacks=()):
-    spec = read_json(HOME / ".config/ds/apps.json")
-    spec = (spec if isinstance(spec, dict) else {}).get(str(home).replace(str(HOME), "~", 1))
-    app = os.path.expanduser(spec.get("app") or "") if isinstance(spec, dict) else ""
-    if not os.path.isdir(app):
-        return next((path for path in fallbacks if os.path.isdir(path)), None)
-    icon = os.path.expanduser(spec.get("icon") or "")
-    if os.path.isfile(icon) and not os.path.exists(os.path.join(app, "Icon\r")):
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            subprocess.run(["osascript", "-l", "JavaScript", "-e", 'ObjC.import("AppKit"); $.NSWorkspace.sharedWorkspace'
-                            f".setIconForFileOptions($.NSImage.alloc.initWithContentsOfFile({json.dumps(icon)}), "
-                            f"{json.dumps(app)}, 0)"], capture_output=True, timeout=10)
-    return app
-
-
-# Start a profile's own app instance if needed and hand it the link; with nobody signed in it
-# comes up on its sign-in screen.
-def codex_app(root, url=""):
-    app = app_for(root) or app_for(HOME / ".codex", CODEX_APPS)
-    if not app:
-        return None
-    if Path(root) == HOME / ".codex":
-        return ["open", "-n", "-a", app, *([url] if url else [])]
-    data = Path(root).parent / "app-data"
-    return ["open", "-n", "-a", app, "--env", f"CODEX_HOME={root}", "--env", f"CODEX_ELECTRON_USER_DATA_PATH={data}",
-            *([url] if url else []), "--args", f"--user-data-dir={data}"]
-
-
-# The Claude app is never forced to start anew (a second launch on a moved data folder does not
-# fold into the first); a link sent to the account's own bundle reaches its running window.
-def claude_app(conf, url=""):
-    app = app_for(conf or HOME / ".claude")
-    if not conf or Path(conf) == HOME / ".claude":
-        return ["open", "-a", app, *([url] if url else [])] if app else (["open", url] if url else None)
-    data = Path(conf).parent / "desktop"
-    return ["open", "-a", app, "--env", f"CLAUDE_CONFIG_DIR={conf}", *([url] if url else []),
-            "--args", f"--user-data-dir={data}"] if app else None
-
-
-def slug(label):
-    return re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-") or "account"
-
-
-# The app of an account: the profile signed in as it, else (Codex) a profile of its own, which
-# comes up on the sign-in screen.
-def account_app(kind, label, name):
-    if kind == "Codex":
-        root = next((root for _, root in profiles() if signed_in(root) and name(signed_in(root)) == label), None)
-        if not root:
-            root = HOME / ".codex-profiles" / slug(label) / "codex"
-            root.mkdir(parents=True, exist_ok=True)
-        return codex_app(root)
-    for _, conf, note in claude_homes():
-        who = (read_json(note).get("oauthAccount") or {}).get("accountUuid")
-        if who and name(who) == label:
-            return claude_app(None if conf == HOME / ".claude" else str(conf))
-    return None
-
-
-# The profile that opens a Codex thread as one account, the thread's newest copy put there first
-# (the old one goes to ~/.cache/ds/backup). None: nobody is signed in as it. A string: why not.
-def seat(row, label, name):
-    newest = max(row.get("homes") or [("", "", "", 0)], key=lambda one: one[3])
-    homes = sorted((root for _, root in profiles() if signed_in(root) and name(signed_in(root)) == label),
-                   key=lambda root: (not app_for(root), str(root) != newest[1]))
-    if not homes or not row.get("homes"):
-        return homes[0] if homes else None
-    target = homes[0]
-    mine = max((one[3] for one in row["homes"] if one[1] == str(target)), default=-1)
-    if mine < newest[3] and UUID.fullmatch(row["id"]):
-        if row["state"] == "busy":
-            return "a turn is still running; another account can take it when it finishes"
-        found = query(Path(newest[1]) / "state_5.sqlite", f"SELECT rollout_path FROM threads WHERE id = '{row['id']}'")
-        # Codex keeps the logs of old threads compressed, next to where the plain one was.
-        source = next((one for one in (Path(found[0][0]), Path(found[0][0] + ".zst")) if one.is_file()), None) if found and found[0][0] else None
-        if not source:
-            return "the session log is missing"
-        goal = target / source.relative_to(newest[1])
-        try:
-            if goal.exists():
-                (PROBE / "backup").mkdir(parents=True, exist_ok=True)
-                shutil.copy2(goal, PROBE / "backup" / f"{int(time.time())}-{goal.name}")
-            goal.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, goal)
-        except OSError as error:
-            return f"could not copy the session: {error}"
-    return target
-
-
-# A thread's link for the Codex app; one on a server names that server, as the app knows it.
-def link(row):
-    return f"codex://threads/{row['id']}" + (f"?hostId={quote(row['link'], safe='')}" if row.get("link") else "")
-
-
-# Each profile's app keeps its own list of servers: say so when this one has not got the thread's.
-def reach(root, row):
-    if not row.get("link"):
-        return ""
-    found = query(Path(root) / ".codex-global-state.sqlite", "SELECT value FROM settings WHERE key = 'codex-managed-remote-connections'")
-    known = loads(found[0][0]) if found else []
-    known = {one.get("hostId") for one in known if isinstance(one, dict)} if isinstance(known, list) else set()
-    return "" if row["link"] in known else f", which has no connection to {row['host']} yet"
-
-
-# Hand a Codex thread to another account: open it in a profile signed in as that account.
-# None means nobody is signed in as that account yet.
-def transfer(row, label, name):
-    home = seat(row, label, name)
-    if home is None or isinstance(home, str):
-        return home
-    return dict(go=codex_app(home, link(row)), where=f"the Codex app as {label}" + reach(home, row), warn="")
-
-
-# A CLI opens in a new Terminal window on the right half of the screen, started from a throwaway
-# .command file (no automation permission); it closes itself when the CLI ends cleanly.
-def window(plan):
-    run = PROBE / "run"
-    run.mkdir(parents=True, exist_ok=True)
-    for old in run.glob("*.command"):
-        if time.time() - old.stat().st_mtime > DAY:
-            old.unlink(missing_ok=True)
-    place = ""
-    with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
-        frame = json.loads(subprocess.run(["osascript", "-l", "JavaScript", "-e", """ObjC.import("AppKit");
-            var s = $.NSScreen.mainScreen, f = s.frame, v = s.visibleFrame;
-            JSON.stringify([v.origin.x + v.size.width / 2, f.size.height - v.origin.y - v.size.height,
-                            v.size.width / 2, v.size.height])"""], capture_output=True, text=True, timeout=5).stdout)
-        place = "printf '\\033[3;%d;%dt\\033[4;%d;%dt'\n" % (frame[0], frame[1], frame[3], frame[2])
-    inner = (f"cd {shlex.quote(plan['cwd'])} && " if plan["cwd"] else "") + "exec " + shlex.join(
-        (["env", *[f"{key}={value}" for key, value in plan["env"].items()]] if plan["env"] else []) + plan["argv"])
-    script = run / f"{int(time.time() * 1000)}.command"
-    script.write_text(f"""#!/bin/sh
-{place}clear
-"${{SHELL:-/bin/zsh}}" -lic {shlex.quote(inner)}
-code=$?
-[ $code -eq 0 ] && osascript -e 'tell application "Terminal" to close (every window whose tty is "'"$(tty)"'") saving no' >/dev/null 2>&1 &
-exit $code
-""")
-    script.chmod(0o755)
-    subprocess.run(["open", "-a", "Terminal", str(script)], check=False)
 
 
 # Hangul and other wide characters take two cells.
-def size(ch):
-    return 0 if unicodedata.combining(ch) else 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+def size(ch): return 0 if unicodedata.combining(ch) else 2 if unicodedata.east_asian_width(ch) in "WF" else 1
 
 
-def wide(text):
-    return sum(size(ch) for ch in str(text) if unicodedata.category(ch)[0] != "C")
+def wide(text): return sum(size(ch) for ch in str(text) if unicodedata.category(ch)[0] != "C")
 
 
 # Pad or cut text to a display width; a tail such as "…" marks the cut.
@@ -737,8 +52,7 @@ def sizes(rows):
     return (("AGE", 6), ("AGENT", 8), ("VIA", 9), ("ACCOUNT", owner), ("HOST", host), ("STATE", 6))
 
 
-def cells(row, now):
-    return (age(row["updated"], now), row["agent"], row["via"], member(row), row["host"], row["state"])
+def cells(row, now): return age(row["updated"], now), row["agent"], row["via"], member(row), row["host"], row["state"]
 
 
 def details(row, now):
@@ -776,18 +90,14 @@ def show(rows, mode):
 
 # A block per agent by default, [s] for one flat table; two-line rows when narrow. Right opens a session.
 def tui(screen, agent, mode):
-    try:
+    with contextlib.suppress(curses.error):
         curses.curs_set(0)
-    except curses.error:
-        pass
     paint, glow = {}, {}
     if curses.has_colors():
         curses.start_color()
-        try:
-            curses.use_default_colors()
-            back = -1
-        except curses.error:
-            back = curses.COLOR_BLACK
+        back = curses.COLOR_BLACK
+        with contextlib.suppress(curses.error):
+            back = curses.use_default_colors() or -1
         rich = curses.COLORS >= 256
         for index, (key, pair) in enumerate([(None, (-1, -1)), *COLORS.items(), *enumerate(ACCOUNT_COLORS)], 1):
             color = pair[0] if rich else pair[1]
@@ -811,13 +121,10 @@ def tui(screen, agent, mode):
     down = getattr(curses, "BUTTON5_PRESSED", curses.REPORT_MOUSE_POSITION)
 
     def mouse(on):
-        try:
+        with contextlib.suppress(curses.error):
             curses.mousemask(curses.ALL_MOUSE_EVENTS | curses.REPORT_MOUSE_POSITION if on else 0)
             curses.mouseinterval(0)
-        except curses.error:
-            pass
-        sys.stdout.write("\033[?1002h" if on else "\033[?1002l")
-        sys.stdout.flush()
+        print("\033[?1002h" if on else "\033[?1002l", end="", flush=True)
 
     mouse(True)
 
@@ -833,19 +140,16 @@ def tui(screen, agent, mode):
         except OSError as error:
             code = error
         signal.signal(signal.SIGINT, held)
-        try:
+        with contextlib.suppress(EOFError, KeyboardInterrupt):
             if code:
                 input(f"ds: ended with {code}; press Enter to return ")
-        except (EOFError, KeyboardInterrupt):
-            pass
         curses.reset_prog_mode()
         screen.clear()
         screen.refresh()
         mouse(pointer)
 
     # Account colors follow the order of the names file, so they stay put when blocks reorder.
-    def load():
-        return collect(), list(dict.fromkeys(names().values())), *usage(namer()), time.time()
+    def load(): return collect(), list(dict.fromkeys(names().values())), *usage(namer()), time.time()
 
     # The Claude reading takes a couple of seconds, so it is fetched on the side every five minutes.
     def watch():
@@ -855,7 +159,7 @@ def tui(screen, agent, mode):
             time.sleep(300)
 
     saved = read_json(PROBE / "claude-usage.json")
-    PLAN.update(saved if isinstance(saved, dict) and isinstance(saved.get("windows"), list) else {})
+    PLAN.update(saved if isinstance(saved.get("windows"), list) else {})
     keep()
     threading.Thread(target=watch, daemon=True).start()
     rows, hues, used, signed, loaded = load()
@@ -874,14 +178,16 @@ def tui(screen, agent, mode):
         def put(y, x, text, span, attr=0, tail=""):
             span = min(span, edge - x)
             if 0 <= y < height and span > 0:
-                try:
+                with contextlib.suppress(curses.error):
                     screen.addstr(y, x, fit(text, span, tail), attr)
-                except curses.error:
-                    pass
             return x + max(span, 0)
 
-        def say(y, x, text, attr=0):
-            return put(y, x, text, wide(text), attr)
+        def say(y, x, text, attr=0): return put(y, x, text, wide(text), attr)
+
+        # An account's limits that have not reset since they were read, and the color for a share used.
+        def limits(mate): return [w for w in (used.get(mate) or {}).get("windows") or [] if not (w["resets"] and w["resets"] <= now)]
+
+        def warmth(share): return "hot" if share >= 90 else "warm" if share >= 70 else "Codex"
 
         # A hand-over that was waiting for a sign-in goes through as soon as the account is there.
         if pending and now - pending["since"] > 1800:
@@ -939,8 +245,9 @@ def tui(screen, agent, mode):
         # Usage above the list ([u] hides it): a card per account, wrapping to two rows; when they
         # do not fit, one line per account.
         known = {**{mate: snap.get("agent") for mate, snap in used.items()}, **signed}
+        roster = hues + spare + sorted({*known} - {*hues, *spare})
         people = [(kind, mate) for kind in dict.fromkeys(label.split()[0] for label in ranked(rows, now))
-                  for mate in hues + spare + sorted({*known} - {*hues, *spare}) if known.get(mate) == kind]
+                  for mate in roster if known.get(mate) == kind]
         people = people if gauge else []
         tiers = -(-len(people) // max(1, (width - 2) // 20))
         cards = 0 < tiers <= 2 and height >= 20
@@ -959,8 +266,7 @@ def tui(screen, agent, mode):
         # Title, and account tabs for the flat list.
         active = sum(r["state"] == "busy" for r in rows)
         seen = sum(item[0] == "row" for item in items)
-        head = (f"ds  {len(pool)}/{len(rows)} sessions  {active} busy" if grouped else
-                f"ds  {seen}/{len(rows)} sessions  {active} busy  sort:{mode}")
+        head = f"ds  {len(pool) if grouped else seen}/{len(rows)} sessions  {active} busy" + ("" if grouped else f"  sort:{mode}")
         keys = ("[↑↓] move [1-9] block [→] open [i]nfo [o] more [/] find [s] list [q]uit" if grouped else
                 "[↑↓] move [→] open [i]nfo [Tab] account [/] find [s]ort [q]uit")
         roomy = len(head) + len(keys) + 3 < width
@@ -983,14 +289,13 @@ def tui(screen, agent, mode):
             span = min(30, (width - 2) // per)
             x0, y, snap = 1 + place % per * span, first + 3 * (place // per), used.get(mate) or {}
             plates.append((y, y + 2, x0, x0 + span - 2, kind, mate))
-            live = [w for w in snap.get("windows") or [] if not (w["resets"] and w["resets"] <= now)]
+            live = limits(mate)
             best = max(live, key=lambda w: w["share"], default=None)
             x = put(y, x0, mate, min(wide(mate), span - 4), ink(shade.get(mate, None), extra=curses.A_BOLD), "…")
             put(y, x, " ●" if mate in signed else "", 2, ink("busy"))
             note = "reset since the last reading" if snap.get("windows") else "no reading yet"
             if best:
-                heat = "hot" if best["share"] >= 90 else "warm" if best["share"] >= 70 else "Codex"
-                full = min(span - 8, round(best["share"] / 100 * (span - 8)))
+                heat, full = warmth(best["share"]), min(span - 8, round(best["share"] / 100 * (span - 8)))
                 x = say(y + 1, x0, "█" * full, ink(heat))
                 x = say(y + 1, x, "░" * (span - 8 - full), ink("faint"))
                 say(y + 1, x, f" {best['share']:3.0f}%", ink(heat, extra=curses.A_BOLD))
@@ -1009,20 +314,18 @@ def tui(screen, agent, mode):
                 say(y + 2, x, stale, ink("faint"))
         for line, (kind, mate) in enumerate(panel):
             y, snap = first + line, used.get(mate) or {}
-            spans_ = [w for w in snap.get("windows") or [] if not (w["resets"] and w["resets"] <= now)]
-            lead = not line or panel[line - 1][0] != kind
+            spans_, lead = limits(mate), not line or panel[line - 1][0] != kind
             x = put(y, 1, kind if lead else "", 8, ink(kind, extra=curses.A_BOLD)) if width >= 64 else 1
             x = put(y, x, mate, max(wide(one) for _, one in panel) + 2, ink(shade.get(mate, None)))
             if spans_ and width >= 64:
                 peak = max(w["share"] for w in spans_)
                 full = min(10, round(peak / 10))
-                x = say(y, x, "█" * full, ink("hot" if peak >= 90 else "warm" if peak >= 70 else "Codex"))
+                x = say(y, x, "█" * full, ink(warmth(peak)))
                 x = say(y, x, "░" * (10 - full) + " ", ink("faint"))
             ends = {round(w["resets"] / 60) for w in spans_ if w["resets"]}
             for place, w in enumerate(spans_):
-                heat = "hot" if w["share"] >= 90 else "warm" if w["share"] >= 70 else "Codex"
                 x = say(y, x, " · " if place else "", ink("faint"))
-                x = say(y, x, f"{w['share']:{4 * (not place)}.0f}% {w['label']}", ink(heat, extra=curses.A_BOLD))
+                x = say(y, x, f"{w['share']:{4 * (not place)}.0f}% {w['label']}", ink(warmth(w["share"]), extra=curses.A_BOLD))
                 if w["resets"] and len(ends) > 1:
                     x = say(y, x, f" ({lasting(w['resets'] - now)})", ink("dim"))
             if len(ends) == 1:
@@ -1125,8 +428,7 @@ def tui(screen, agent, mode):
             span = max(wide(one) for one in menu["items"]) + 2
             lines = [f' Hand over "{menu["row"]["title"]}" to']
             for place, mate in enumerate(menu["items"], 1):
-                spans_ = [w for w in (used.get(mate) or {}).get("windows") or [] if not (w["resets"] and w["resets"] <= now)]
-                best = max(spans_, key=lambda w: w["share"], default=None)
+                best = max(limits(mate), key=lambda w: w["share"], default=None)
                 lines.append(f" {place}  {fit(mate, span)}{fit(f'{best['share']:.0f}% of {best['label']}' if best else 'no reading', 18)}"
                              + ("signed in" if mate in signed else "not signed in: opens a sign-in window"))
             lines.append(" [1-9] choose   [Esc] cancel")
@@ -1177,8 +479,7 @@ def tui(screen, agent, mode):
                 plan = transfer(row, label, namer())
                 if plan is None:
                     # Nobody is signed in as that account: open its own profile on the sign-in screen.
-                    root = HOME / ".codex-profiles" / slug(label) / "codex"
-                    root.mkdir(parents=True, exist_ok=True)
+                    root = own_profile(label)
                     subprocess.run(codex_app(root) or ["true"], check=False)
                     pending = dict(row=row, label=label, root=root, since=now)
                     notice = f"sign in as {label} in the window that opened; the hand-over then continues by itself"
@@ -1302,7 +603,7 @@ def tui(screen, agent, mode):
         elif key == "u":
             gauge = not gauge
         elif key == "t" and current:
-            mates = [mate for mate in hues + spare + sorted({*known} - {*hues, *spare}) if known.get(mate) == "Codex"]
+            mates = [mate for mate in roster if known.get(mate) == "Codex"]
             if current["agent"] == "Codex" and mates:
                 menu = dict(row=current, items=mates[:9])
             else:
@@ -1351,8 +652,7 @@ def main():
         except KeyboardInterrupt:
             return
         finally:
-            sys.stdout.write("\033[?1002l")
-            sys.stdout.flush()
+            print("\033[?1002l", end="", flush=True)
     rows = [r for r in collect() if not args.agent or r["agent"].lower() == args.agent]
     if args.json:
         print(json.dumps(order(rows, args.sort or "newest"), ensure_ascii=False, indent=2))

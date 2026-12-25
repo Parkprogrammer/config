@@ -1,0 +1,206 @@
+"""ds: open a session as its account, in that account's app or a new Terminal window."""
+
+import contextlib, json, os, re, shlex, shutil, subprocess, time
+from pathlib import Path
+from urllib.parse import quote
+
+from ds_sessions import DAY, HOME, LOCAL, PROBE, UUID, claude_homes, loads, member, namer, profiles, query, read_json, signed_in
+
+# Codex ships its CLI inside the desktop app when it is not on PATH.
+CODEX_APPS = ("/Applications/ChatGPT.app", "/Applications/Codex.app")
+
+
+# Where a session opens: its own app when it lives there (a link the app understands), else its
+# CLI. Returns a dict with "url" or "argv", or a string saying why it cannot be opened.
+def opener(row):
+    here = row["cwd"] if row["cwd"] and os.path.isdir(row["cwd"]) else None
+    want = member(row)
+    if row["agent"] == "Claude" and row["via"] == "App" and re.fullmatch(r"local_[A-Za-z0-9-]{1,64}", row.get("app") or ""):
+        go = claude_app(row.get("home"), f"claude://code/continue?session={row['app']}")
+        if go:
+            return dict(go=go, where=f"the Claude app as {want}",
+                        warn="" if row.get("own") else f"no Claude app signed in as {want} has this session; it may not show")
+    # Codex: the account on the row picks the profile. Nobody signed in as it: the copy used last, asked twice.
+    home, who, nag = None, want, ""
+    if row["agent"] == "Codex":
+        home = seat(row, want, namer()) if want != "-" else None
+        if isinstance(home, str):
+            return home
+        if not home:
+            newest = max(row.get("homes") or [("", "", "", 0)], key=lambda one: one[3])[1]
+            home = Path(newest or dict(profiles()).get((row["profiles"] or ["default"])[0], HOME / ".codex"))
+            who = namer()(signed_in(home)) if signed_in(home) else "nobody"
+            nag = f"nobody is signed in as {want}; this opens it as {who}" if want != "-" else ""
+        if row["via"] in ("App", "-"):
+            go = codex_app(home, link(row))
+            if go:
+                return dict(go=go, where=f"the Codex app as {who}" + reach(home, row), warn=nag)
+    # A CLI copy of a session that is running somewhere else would be a second, separate copy.
+    warn = (f"still running here (pid {row['pid']}); this starts a second copy" if row.get("pid") else
+            "a turn is running in the app; this starts a second copy" if row["state"] == "busy" else nag)
+    argv = ["claude", "--resume", row["id"]] if row["agent"] == "Claude" else ["codex", "resume", row["id"]]
+    if row["id"].startswith("local_"):
+        return "this session has no CLI id to resume"
+    # Remote: the same command in a login shell on that host, so its PATH and its sign-in apply.
+    if row["host"] != LOCAL:
+        go = f"cd {shlex.quote(row['cwd'])} && " if row["cwd"] else ""
+        return dict(argv=["ssh", "-t", row["host"], f'{go}exec "$SHELL" -lic {shlex.quote(shlex.join(argv))}'],
+                    cwd=None, env={}, warn=warn)
+    if row["agent"] == "Claude":
+        argv[0] = shutil.which("claude")
+        if not argv[0] or not here:
+            return f"folder is gone: {row['cwd']}" if argv[0] else "claude CLI not found"
+        return dict(argv=argv, cwd=here, env={"CLAUDE_CONFIG_DIR": row["home"]} if row.get("home") else {}, warn=warn)
+    argv[0] = codex_bin()
+    if not argv[0] or not row.get("homes"):
+        return "codex CLI not found" if not argv[0] else "no local copy of this thread"
+    return dict(argv=argv, cwd=here, env={"CODEX_HOME": str(home)}, warn=warn)
+
+
+# The Codex CLI: on PATH, else the one shipped inside the desktop app (which may have been renamed).
+def codex_bin():
+    inside = [os.path.join(app, "Contents/Resources/codex-cli/bin/codex") for app in (app_for(HOME / ".codex", CODEX_APPS), *CODEX_APPS) if app]
+    return shutil.which("codex") or next((path for path in inside if os.access(path, os.X_OK)), None)
+
+
+# The app bundle that serves a profile, from ~/.config/ds/apps.json (see README). An app update
+# drops a copy's badge icon; it is put back here.
+def app_for(home, fallbacks=()):
+    spec = read_json(HOME / ".config/ds/apps.json").get(str(home).replace(str(HOME), "~", 1))
+    app = os.path.expanduser(spec.get("app") or "") if isinstance(spec, dict) else ""
+    if not os.path.isdir(app):
+        return next((path for path in fallbacks if os.path.isdir(path)), None)
+    icon = os.path.expanduser(spec.get("icon") or "")
+    if os.path.isfile(icon) and not os.path.exists(os.path.join(app, "Icon\r")):
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(["osascript", "-l", "JavaScript", "-e", 'ObjC.import("AppKit"); $.NSWorkspace.sharedWorkspace'
+                            f".setIconForFileOptions($.NSImage.alloc.initWithContentsOfFile({json.dumps(icon)}), "
+                            f"{json.dumps(app)}, 0)"], capture_output=True, timeout=10)
+    return app
+
+
+# Start a profile's own app instance if needed and hand it the link; with nobody signed in it
+# comes up on its sign-in screen.
+def codex_app(root, url=""):
+    app = app_for(root) or app_for(HOME / ".codex", CODEX_APPS)
+    if not app:
+        return None
+    if Path(root) == HOME / ".codex":
+        return ["open", "-n", "-a", app, *([url] if url else [])]
+    data = Path(root).parent / "app-data"
+    return ["open", "-n", "-a", app, "--env", f"CODEX_HOME={root}", "--env", f"CODEX_ELECTRON_USER_DATA_PATH={data}",
+            *([url] if url else []), "--args", f"--user-data-dir={data}"]
+
+
+# The Claude app is never forced to start anew (a second launch on a moved data folder does not
+# fold into the first); a link sent to the account's own bundle reaches its running window.
+def claude_app(conf, url=""):
+    app = app_for(conf or HOME / ".claude")
+    if not conf or Path(conf) == HOME / ".claude":
+        return ["open", "-a", app, *([url] if url else [])] if app else (["open", url] if url else None)
+    data = Path(conf).parent / "desktop"
+    return ["open", "-a", app, "--env", f"CLAUDE_CONFIG_DIR={conf}", *([url] if url else []),
+            "--args", f"--user-data-dir={data}"] if app else None
+
+
+# The Codex profiles signed in as one account.
+def holders(label, name): return [root for _, root in profiles() if signed_in(root) and name(signed_in(root)) == label]
+
+
+# A profile of an account's own, for when nobody is signed in as it: its app comes up on the sign-in screen.
+def own_profile(label):
+    root = HOME / ".codex-profiles" / (re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-") or "account") / "codex"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+# The app of an account: the profile signed in as it, else (Codex) a profile of its own.
+def account_app(kind, label, name):
+    if kind == "Codex":
+        return codex_app(next(iter(holders(label, name)), None) or own_profile(label))
+    for _, conf, note in claude_homes():
+        who = (read_json(note).get("oauthAccount") or {}).get("accountUuid")
+        if who and name(who) == label:
+            return claude_app(None if conf == HOME / ".claude" else str(conf))
+    return None
+
+
+# The profile that opens a Codex thread as one account, the thread's newest copy put there first
+# (the old one goes to ~/.cache/ds/backup). None: nobody is signed in as it. A string: why not.
+def seat(row, label, name):
+    newest = max(row.get("homes") or [("", "", "", 0)], key=lambda one: one[3])
+    homes = sorted(holders(label, name), key=lambda root: (not app_for(root), str(root) != newest[1]))
+    if not homes or not row.get("homes"):
+        return homes[0] if homes else None
+    target = homes[0]
+    mine = max((one[3] for one in row["homes"] if one[1] == str(target)), default=-1)
+    if mine < newest[3] and UUID.fullmatch(row["id"]):
+        if row["state"] == "busy":
+            return "a turn is still running; another account can take it when it finishes"
+        found = query(Path(newest[1]) / "state_5.sqlite", f"SELECT rollout_path FROM threads WHERE id = '{row['id']}'")
+        # Codex keeps the logs of old threads compressed, next to where the plain one was.
+        source = next((one for one in (Path(found[0][0]), Path(found[0][0] + ".zst")) if one.is_file()), None) if found and found[0][0] else None
+        if not source:
+            return "the session log is missing"
+        goal = target / source.relative_to(newest[1])
+        try:
+            if goal.exists():
+                (PROBE / "backup").mkdir(parents=True, exist_ok=True)
+                shutil.copy2(goal, PROBE / "backup" / f"{int(time.time())}-{goal.name}")
+            goal.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, goal)
+        except OSError as error:
+            return f"could not copy the session: {error}"
+    return target
+
+
+# A thread's link for the Codex app; one on a server names that server, as the app knows it.
+def link(row): return f"codex://threads/{row['id']}" + (f"?hostId={quote(row['link'], safe='')}" if row.get("link") else "")
+
+
+# Each profile's app keeps its own list of servers: say so when this one has not got the thread's.
+def reach(root, row):
+    if not row.get("link"):
+        return ""
+    found = query(Path(root) / ".codex-global-state.sqlite", "SELECT value FROM settings WHERE key = 'codex-managed-remote-connections'")
+    known = loads(found[0][0]) if found else []
+    known = {one.get("hostId") for one in known if isinstance(one, dict)} if isinstance(known, list) else set()
+    return "" if row["link"] in known else f", which has no connection to {row['host']} yet"
+
+
+# Hand a Codex thread to another account: open it in a profile signed in as that account.
+# None means nobody is signed in as that account yet.
+def transfer(row, label, name):
+    home = seat(row, label, name)
+    if home is None or isinstance(home, str):
+        return home
+    return dict(go=codex_app(home, link(row)), where=f"the Codex app as {label}" + reach(home, row), warn="")
+
+
+# A CLI opens in a new Terminal window on the right half of the screen, started from a throwaway
+# .command file (no automation permission); it closes itself when the CLI ends cleanly.
+def window(plan):
+    run = PROBE / "run"
+    run.mkdir(parents=True, exist_ok=True)
+    for old in run.glob("*.command"):
+        if time.time() - old.stat().st_mtime > DAY:
+            old.unlink(missing_ok=True)
+    place = ""
+    with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+        frame = json.loads(subprocess.run(["osascript", "-l", "JavaScript", "-e", """ObjC.import("AppKit");
+            var s = $.NSScreen.mainScreen, f = s.frame, v = s.visibleFrame;
+            JSON.stringify([v.origin.x + v.size.width / 2, f.size.height - v.origin.y - v.size.height,
+                            v.size.width / 2, v.size.height])"""], capture_output=True, text=True, timeout=5).stdout)
+        place = "printf '\\033[3;%d;%dt\\033[4;%d;%dt'\n" % (frame[0], frame[1], frame[3], frame[2])
+    inner = (f"cd {shlex.quote(plan['cwd'])} && " if plan["cwd"] else "") + "exec " + shlex.join(
+        (["env", *[f"{key}={value}" for key, value in plan["env"].items()]] if plan["env"] else []) + plan["argv"])
+    script = run / f"{int(time.time() * 1000)}.command"
+    script.write_text(f"""#!/bin/sh
+{place}clear
+"${{SHELL:-/bin/zsh}}" -lic {shlex.quote(inner)}
+code=$?
+[ $code -eq 0 ] && osascript -e 'tell application "Terminal" to close (every window whose tty is "'"$(tty)"'") saving no' >/dev/null 2>&1 &
+exit $code
+""")
+    script.chmod(0o755)
+    subprocess.run(["open", "-a", "Terminal", str(script)], check=False)
