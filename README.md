@@ -1,6 +1,6 @@
-# My vim setting
+# My Settings
 
-Mostly for windows key-map compatibility
+My Computer Use settings mostly for CLI
 
 ## ds
 
