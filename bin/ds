@@ -547,12 +547,13 @@ def tui(screen, agent, mode):
                 lines.append(f" {place}  {fit(mate, span)}{fit(f'{best['share']:.0f}% of {best['label']}' if best else 'no reading', 18)}"
                              + ("signed in" if mate in signed else "not signed in: opens a sign-in window"))
 
-            lines.append(" [1-9] choose   [Esc] cancel")
+            lines.append(" [↑↓] move   [Enter] choose   [Esc] cancel")
             box = min(width - 2, max(map(wide, lines)) + 2)
             x0, y0 = max(0, (width - box) // 2), max(1, (height - len(lines)) // 2)
 
             for line, text in enumerate(lines):
-                put(y0 + line, x0, text, box, ink(None, True, curses.A_BOLD * (line == 0)) if glow else curses.A_REVERSE, "…")
+                look = ink(None, True, curses.A_BOLD * (line == 0)) if glow else curses.A_REVERSE
+                put(y0 + line, x0, text, box, curses.A_BOLD | (curses.A_REVERSE if glow else 0) if line == menu["at"] + 1 else look, "…")
                 taps.update({y0 + line: line} if 0 < line < len(lines) - 1 else {})
 
         # Footer: search prompt while typing, else the active filters and remaining keys.
@@ -593,7 +594,15 @@ def tui(screen, agent, mode):
             continue
 
         if menu:
-            pick = int(key) if isinstance(key, str) and key.isdigit() else None
+            step = {curses.KEY_DOWN: 1, "j": 1, curses.KEY_UP: -1, "k": -1}.get(key)
+
+            # Arrows move the mark; Enter takes the marked account, a digit takes one directly.
+            if step:
+                menu["at"] = (menu["at"] + step) % len(menu["items"])
+                continue
+
+            pick = (int(key) if isinstance(key, str) and key.isdigit() else
+                    menu["at"] + 1 if key in (curses.KEY_RIGHT, "l", "\n", "\r", curses.KEY_ENTER) else None)
 
             if key == curses.KEY_MOUSE:
                 with contextlib.suppress(curses.error):
@@ -759,7 +768,7 @@ def tui(screen, agent, mode):
             mates = [mate for mate in roster if known.get(mate) == "Codex"]
 
             if current["agent"] == "Codex" and mates:
-                menu = dict(row=current, items=mates[:9])
+                menu = dict(row=current, items=mates[:9], at=0)
             else:
                 notice = "handing a session to another account works for Codex so far"
         elif key == "r":
