@@ -221,7 +221,7 @@ def reach(root, row):
     known = loads(found[0][0]) if found else []
     known = {one.get("hostId") for one in known if isinstance(one, dict)} if isinstance(known, list) else set()
 
-    return "" if row["link"] in known else f", which has no connection to {row['host']} yet"
+    return "" if row["link"] in known else f" (no connection to {row['host']} there yet)"
 
 
 # Hand a Codex thread to another account: open it in a profile signed in as that account.
@@ -236,36 +236,40 @@ def transfer(row, label, name):
     return dict(go=codex_app(home, link(row)), where=f"the Codex app as {label}" + reach(home, row), warn="")
 
 
-# Hand a Codex thread to Claude Code: ds_handoff.py writes down what was said, and a new Claude
-# session in the thread's folder starts by reading that note. For a thread on a server both happen
-# there, in one SSH session, as whoever is signed in to Claude on it.
-def to_claude(row, conf):
+# Hand a session to the other agent, or to another account, as a new session: ds_handoff.py
+# writes down what was said and the new CLI, in the session's folder, starts by reading that note.
+# For a session on a server both happen there, in one SSH session, as whoever is signed in on it.
+def handoff(row, kind, home):
 
-    script = Path(__file__).with_name("ds_handoff.py")
-    ask = (f'Read ~/.cache/ds/handoff/{row["id"]}.md (in the home folder): it is the transcript of the Codex session "{row["title"]}", '
-           "which is being handed over to you. Reply with a short summary of where the work stands and what was about to "
-           "happen next, then wait for the user. Change nothing until asked.")
+    script, source, cli = Path(__file__).with_name("ds_handoff.py"), row["agent"].lower(), kind.lower()
+
+    ask = (f'Read ~/.cache/ds/handoff/{row["id"]}.md (in the home folder): it is the transcript of the {row["agent"]} session '
+           f'"{row["title"]}", which is being handed over to you. Reply with a short summary of where the work stands and '
+           "what was about to happen next, then wait for the user. Change nothing until asked.")
 
     if row["host"] != LOCAL:
         go = f"cd {shlex.quote(row['cwd'])} && " if row["cwd"] else ""
-        note = f"python3 -c {shlex.quote(script.read_text())} {row['id']} {shlex.quote(row['title'])}"
+        note = f"python3 -c {shlex.quote(script.read_text())} {source} {row['id']} {shlex.quote(row['title'])}"
 
-        return dict(argv=["ssh", "-t", row["host"], f'{note} && {go}exec "$SHELL" -lic {shlex.quote(shlex.join(["claude", ask]))}'],
+        return dict(argv=["ssh", "-t", row["host"], f'{note} && {go}exec "$SHELL" -lic {shlex.quote(shlex.join([cli, ask]))}'],
                     cwd=None, env={}, warn="")
 
+    # The log is read from the profile holding the newest copy (Codex) or the install of the row (Claude).
+    binary = shutil.which("claude") if kind == "Claude" else codex_bin()
     newest = max(row.get("homes") or [("", "", "", 0)], key=lambda one: one[3])[1]
+    logs = {"CODEX_HOME": newest} if source == "codex" else {"CLAUDE_CONFIG_DIR": row.get("home") or str(HOME / ".claude")}
 
-    if not shutil.which("claude") or not newest:
-        return "no local copy of this thread" if shutil.which("claude") else "claude CLI not found"
+    if not binary or not all(logs.values()) or row["id"].startswith("local_"):
+        return "no local log of this session" if binary else f"{cli} CLI not found"
 
-    made = subprocess.run([sys.executable, str(script), row["id"], row["title"]], capture_output=True, text=True,
-                          env={**os.environ, "CODEX_HOME": newest})
+    made = subprocess.run([sys.executable, str(script), source, row["id"], row["title"]], capture_output=True, text=True,
+                          env={**os.environ, **logs})
 
     if made.returncode:
         return made.stderr.strip() or "could not write the hand-over note"
 
-    return dict(argv=[shutil.which("claude"), ask], cwd=row["cwd"] if row["cwd"] and os.path.isdir(row["cwd"]) else str(HOME),
-                env={"CLAUDE_CONFIG_DIR": conf} if conf else {}, warn="")
+    return dict(argv=[binary, ask], cwd=row["cwd"] if row["cwd"] and os.path.isdir(row["cwd"]) else str(HOME), warn="",
+                env={{"Claude": "CLAUDE_CONFIG_DIR", "Codex": "CODEX_HOME"}[kind]: str(home)} if home else {})
 
 
 # Inside tmux a CLI gets a tmux session of its own: the client moves to it and comes back here
@@ -280,6 +284,7 @@ def tmux_session(row, plan=None):
 
         here = subprocess.run(["tmux", "display-message", "-p", "#S"], capture_output=True, text=True).stdout.strip()
         inner = shlex.join((["env", *[f"{key}={value}" for key, value in plan["env"].items()]] if plan["env"] else []) + plan["argv"])
+
         # The "=" is quoted on its own: zsh would take a bare =name for a command to look up.
         after = f"|| {{ echo 'ds: ended with an error; press Enter'; read line; }}; tmux switch-client -t '='{shlex.quote(here)}"
         subprocess.run(["tmux", "new-session", "-d", "-s", name, *(["-c", plan["cwd"]] if plan["cwd"] else []), f"{inner} {after}"], check=False)

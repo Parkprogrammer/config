@@ -4,7 +4,7 @@
 import argparse, contextlib, curses, json, os, shlex, shutil, signal, subprocess, sys, threading, time, unicodedata
 from itertools import accumulate
 
-from ds_open import account_app, codex_app, opener, own_profile, tmux_session, to_claude, transfer, window
+from ds_open import account_app, codex_app, handoff, holders, opener, own_profile, tmux_session, transfer, window
 from ds_sessions import HOME, LOCAL, PROBE, WEEK, age, block, claude_homes, collect, member, names, namer, order, project, ranked, read_json, signed_in
 from ds_usage import FRESH, PLAN, claude_usage, codex_usage, keep, lasting, usage
 
@@ -255,7 +255,7 @@ def tui(screen, agent, mode):
 
             if isinstance(plan, dict):
                 subprocess.run(plan["go"], check=False)
-                notice, pending = f"handed over: opened in {plan['where']}", None
+                notice, pending = f"opened in {plan['where']}", None
             elif isinstance(plan, str) or (other and namer()(other) != pending["label"]):
                 notice = plan or f"that window is signed in as {namer()(other)}, not {pending['label']}"
                 pending = None
@@ -556,11 +556,11 @@ def tui(screen, agent, mode):
             span = max(wide(mate) for _, mate, _ in menu["items"]) + 2
             lines, marks = [f' Hand over "{menu["row"]["title"]}" to'], {}
 
-            # Codex accounts first, then a line and Claude Code; a number on each, the line has none.
+            # The session's own agent first, then a line and the other one; a number on each, the line has none.
             for place, (kind, mate, _) in enumerate(menu["items"], 1):
                 best = max(limits(mate), key=lambda w: w["share"], default=None)
-                state = "signed in" if mate in signed else "with its sign-in there" if kind == "Claude" else "not signed in: opens a sign-in window"
-                lines += [""] if kind == "Claude" and menu["items"][place - 2][0] == "Codex" else []
+                state = "signed in" if mate in signed else "signed in there" if mate not in known else "opens a sign-in window"
+                lines += [""] if place > 1 and kind != menu["items"][place - 2][0] else []
                 marks[len(lines)] = place
                 lines.append(f" {place}  {fit(mate, span)}{fit(f'{best['share']:.0f}% of {best['label']}' if best else 'no reading' if mate in known else '', 18)}{state}")
 
@@ -628,22 +628,25 @@ def tui(screen, agent, mode):
                     pick = taps.get(my) if button & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED) else None
 
             if pick and pick <= len(menu["items"]):
-                row, (kind, label, conf), menu = menu["row"], menu["items"][pick - 1], None
-                plan = to_claude(row, conf) if kind == "Claude" else transfer(row, label, namer())
+                row, (kind, label, home), menu = menu["row"], menu["items"][pick - 1], None
 
-                if kind == "Claude":
-                    notice = plan if isinstance(plan, str) else cli(plan, dict(row, title=f"{row['title']} claude")) or notice
+                # A Codex thread moves between Codex accounts as it is; anything else starts a new session from a note.
+                moved = kind == row["agent"] == "Codex"
+                plan = transfer(row, label, namer()) if moved else handoff(row, kind, home)
+
+                if not moved:
+                    notice = plan if isinstance(plan, str) else cli(plan, dict(row, title=f"{row['title']} {kind.lower()}")) or notice
                 elif plan is None:
                     # Nobody is signed in as that account: open its own profile on the sign-in screen.
                     root = own_profile(label)
                     subprocess.run(codex_app(root) or ["true"], check=False)
                     pending = dict(row=row, label=label, root=root, since=now)
-                    notice = f"sign in as {label} in the window that opened; the hand-over then continues by itself"
+                    notice = f"sign in as {label} in its window; it goes on then"
                 elif isinstance(plan, str):
                     notice = plan
                 else:
                     subprocess.run(plan["go"], check=False)
-                    notice = f"handed over: opened in {plan['where']}"
+                    notice = f"opened in {plan['where']}"
             elif key != curses.KEY_MOUSE and pick is None:
                 menu = None
 
@@ -785,17 +788,20 @@ def tui(screen, agent, mode):
         elif key == "u":
             gauge = not gauge
         elif key == "t" and current:
-            mates = [("Codex", mate, None) for mate in roster if known.get(mate) == "Codex"]
-            # Claude Code takes a thread of this Mac as one of its accounts, one on a server as whoever is signed in there.
-            homes = {namer()(who): None if conf == HOME / ".claude" else str(conf) for _, conf, note in claude_homes()
-                     if (who := (read_json(note).get("oauthAccount") or {}).get("accountUuid"))}
-            crew = ([("Claude", mate, homes[mate]) for mate in roster if mate in homes] if current["host"] == LOCAL else
-                    [("Claude", f"Claude Code on {current['host']}", None)])
+            name, other = namer(), "Claude" if current["agent"] == "Codex" else "Codex"
 
-            if current["agent"] == "Codex" and mates:
-                menu = dict(row=current, items=(mates + crew)[:9], at=0)
-            else:
-                notice = f"nothing was done: only Codex sessions can be handed over so far, and this one is {current['agent']}"
+            dens = {name(who): None if conf == HOME / ".claude" else str(conf) for _, conf, note in claude_homes()
+                    if (who := (read_json(note).get("oauthAccount") or {}).get("accountUuid"))}
+
+            # The accounts that can take it: every Codex account for a Codex thread (it moves as it is),
+            # else the signed-in ones (a new session from a note); on a server, whoever is signed in there.
+            codex = [("Codex", mate, next(iter(holders(mate, name)), None)) for mate in roster if known.get(mate) == "Codex"]
+            claude = [("Claude", mate, dens[mate]) for mate in roster if mate in dens]
+            mine = codex if current["agent"] == "Codex" else [one for one in claude if one[1] != member(current)]
+            rest = [one for one in (claude if other == "Claude" else codex) if one[1] in signed]
+            far = [(other, f"{'Claude Code' if other == 'Claude' else 'Codex'} on {current['host']}", None)]
+            items = (mine + rest if current["host"] == LOCAL else mine * (other == "Claude") + far)[:9]
+            menu, notice = (dict(row=current, items=items, at=0), "") if items else (None, "no account to hand this over to")
         elif key == "r":
             threading.Thread(target=lambda: (claude_usage(), codex_usage()), daemon=True).start()
             rows, hues, used, signed, loaded = load()
