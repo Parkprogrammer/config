@@ -4,8 +4,8 @@
 import argparse, contextlib, curses, json, os, shlex, shutil, signal, subprocess, sys, threading, time, unicodedata
 from itertools import accumulate
 
-from ds_open import account_app, codex_app, opener, own_profile, tmux_session, transfer, window
-from ds_sessions import LOCAL, PROBE, WEEK, age, block, collect, member, names, namer, order, project, ranked, read_json, signed_in
+from ds_open import account_app, codex_app, opener, own_profile, tmux_session, to_claude, transfer, window
+from ds_sessions import HOME, LOCAL, PROBE, WEEK, age, block, claude_homes, collect, member, names, namer, order, project, ranked, read_json, signed_in
 from ds_usage import FRESH, PLAN, claude_usage, codex_usage, keep, lasting, usage
 
 SORTS = ("agent", "newest", "app")
@@ -183,6 +183,21 @@ def tui(screen, agent, mode):
         screen.clear()
         screen.refresh()
         mouse(pointer)
+
+    # A CLI plan: its own tmux session inside tmux, a new Terminal window on the Mac, else this terminal.
+    def cli(plan, row):
+
+        if os.environ.get("TMUX"):
+            return f"opened in tmux session {tmux_session(row, plan)}"
+
+        if sys.platform != "darwin" or os.environ.get("SSH_CONNECTION") or not shutil.which("open"):
+            launch(plan)
+            FRESH.set()
+            return ""
+
+        window(plan)
+
+        return "opened in a new Terminal window"
 
     # Account colors follow the order of the names file, so they stay put when blocks reorder.
     def load(): return collect(), list(dict.fromkeys(names().values())), *usage(namer()), time.time()
@@ -538,14 +553,16 @@ def tui(screen, agent, mode):
         taps = {}
 
         if menu:
-            span = max(wide(one) for one in menu["items"]) + 2
-            lines = [f' Hand over "{menu["row"]["title"]}" to']
+            span = max(wide(mate) for _, mate, _ in menu["items"]) + 2
+            lines, marks = [f' Hand over "{menu["row"]["title"]}" to'], {}
 
-            for place, mate in enumerate(menu["items"], 1):
+            # Codex accounts first, then a line and Claude Code; a number on each, the line has none.
+            for place, (kind, mate, _) in enumerate(menu["items"], 1):
                 best = max(limits(mate), key=lambda w: w["share"], default=None)
-
-                lines.append(f" {place}  {fit(mate, span)}{fit(f'{best['share']:.0f}% of {best['label']}' if best else 'no reading', 18)}"
-                             + ("signed in" if mate in signed else "not signed in: opens a sign-in window"))
+                state = "signed in" if mate in signed else "with its sign-in there" if kind == "Claude" else "not signed in: opens a sign-in window"
+                lines += [""] if kind == "Claude" and menu["items"][place - 2][0] == "Codex" else []
+                marks[len(lines)] = place
+                lines.append(f" {place}  {fit(mate, span)}{fit(f'{best['share']:.0f}% of {best['label']}' if best else 'no reading' if mate in known else '', 18)}{state}")
 
             lines.append(" [↑↓] move   [Enter] choose   [Esc] cancel")
             box = min(width - 2, max(map(wide, lines)) + 2)
@@ -553,8 +570,9 @@ def tui(screen, agent, mode):
 
             for line, text in enumerate(lines):
                 look = ink(None, True, curses.A_BOLD * (line == 0)) if glow else curses.A_REVERSE
-                put(y0 + line, x0, text, box, curses.A_BOLD | (curses.A_REVERSE if glow else 0) if line == menu["at"] + 1 else look, "…")
-                taps.update({y0 + line: line} if 0 < line < len(lines) - 1 else {})
+                look = curses.A_BOLD | (curses.A_REVERSE if glow else 0) if marks.get(line) == menu["at"] + 1 else look
+                put(y0 + line, x0, text or " " + "─" * (box - 2), box, look, "…")
+                taps.update({y0 + line: marks[line]} if line in marks else {})
 
         # Footer: search prompt while typing, else the active filters and remaining keys.
         scope = "  ".join(part for part in (agent, via, f"/{find}" if find else "") if part) or "all"
@@ -610,10 +628,12 @@ def tui(screen, agent, mode):
                     pick = taps.get(my) if button & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED) else None
 
             if pick and pick <= len(menu["items"]):
-                row, label, menu = menu["row"], menu["items"][pick - 1], None
-                plan = transfer(row, label, namer())
+                row, (kind, label, conf), menu = menu["row"], menu["items"][pick - 1], None
+                plan = to_claude(row, conf) if kind == "Claude" else transfer(row, label, namer())
 
-                if plan is None:
+                if kind == "Claude":
+                    notice = plan if isinstance(plan, str) else cli(plan, dict(row, title=f"{row['title']} claude")) or notice
+                elif plan is None:
                     # Nobody is signed in as that account: open its own profile on the sign-in screen.
                     root = own_profile(label)
                     subprocess.run(codex_app(root) or ["true"], check=False)
@@ -765,12 +785,17 @@ def tui(screen, agent, mode):
         elif key == "u":
             gauge = not gauge
         elif key == "t" and current:
-            mates = [mate for mate in roster if known.get(mate) == "Codex"]
+            mates = [("Codex", mate, None) for mate in roster if known.get(mate) == "Codex"]
+            # Claude Code takes a thread of this Mac as one of its accounts, one on a server as whoever is signed in there.
+            homes = {namer()(who): None if conf == HOME / ".claude" else str(conf) for _, conf, note in claude_homes()
+                     if (who := (read_json(note).get("oauthAccount") or {}).get("accountUuid"))}
+            crew = ([("Claude", mate, homes[mate]) for mate in roster if mate in homes] if current["host"] == LOCAL else
+                    [("Claude", f"Claude Code on {current['host']}", None)])
 
             if current["agent"] == "Codex" and mates:
-                menu = dict(row=current, items=mates[:9], at=0)
+                menu = dict(row=current, items=(mates + crew)[:9], at=0)
             else:
-                notice = "handing a session to another account works for Codex so far"
+                notice = "handing a session over works for Codex sessions so far"
         elif key == "r":
             threading.Thread(target=lambda: (claude_usage(), codex_usage()), daemon=True).start()
             rows, hues, used, signed, loaded = load()
@@ -786,18 +811,13 @@ def tui(screen, agent, mode):
                 notice = "back in its tmux session"
             elif plan["warn"] and primed != current["id"]:
                 notice, armed = f"{plan['warn']}  -  press again to open it anyway", current["id"]
-            elif inside:
-                notice = f"opened in tmux session {tmux_session(current, plan)}"
+            elif "argv" in plan:
+                notice = cli(plan, current)
             elif sys.platform != "darwin" or os.environ.get("SSH_CONNECTION") or not shutil.which("open"):
-                launch(plan) if "argv" in plan else None
-                notice = "" if "argv" in plan else "this session lives in a desktop app; open it on the Mac"
-                rows, hues, used, signed, loaded = load()
-            elif "go" in plan:
+                notice = "this session lives in a desktop app; open it on the Mac"
+            else:
                 subprocess.run(plan["go"], check=False)
                 notice = f"opened in {plan['where']}"
-            else:
-                window(plan)
-                notice = "opened in a new Terminal window"
 
         # Unfolding keeps the cursor on the first newly shown row; folding puts it on the "more" line.
         if fold is not None:

@@ -1,6 +1,6 @@
 """ds: open a session as its account, in that account's app or a new Terminal window."""
 
-import contextlib, json, os, re, shlex, shutil, subprocess, time
+import contextlib, json, os, re, shlex, shutil, subprocess, sys, time
 from pathlib import Path
 from urllib.parse import quote
 
@@ -234,6 +234,38 @@ def transfer(row, label, name):
         return home
 
     return dict(go=codex_app(home, link(row)), where=f"the Codex app as {label}" + reach(home, row), warn="")
+
+
+# Hand a Codex thread to Claude Code: ds_handoff.py writes down what was said, and a new Claude
+# session in the thread's folder starts by reading that note. For a thread on a server both happen
+# there, in one SSH session, as whoever is signed in to Claude on it.
+def to_claude(row, conf):
+
+    script = Path(__file__).with_name("ds_handoff.py")
+    ask = (f'Read ~/.cache/ds/handoff/{row["id"]}.md (in the home folder): it is the transcript of the Codex session "{row["title"]}", '
+           "which is being handed over to you. Reply with a short summary of where the work stands and what was about to "
+           "happen next, then wait for the user. Change nothing until asked.")
+
+    if row["host"] != LOCAL:
+        go = f"cd {shlex.quote(row['cwd'])} && " if row["cwd"] else ""
+        note = f"python3 -c {shlex.quote(script.read_text())} {row['id']} {shlex.quote(row['title'])}"
+
+        return dict(argv=["ssh", "-t", row["host"], f'{note} && {go}exec "$SHELL" -lic {shlex.quote(shlex.join(["claude", ask]))}'],
+                    cwd=None, env={}, warn="")
+
+    newest = max(row.get("homes") or [("", "", "", 0)], key=lambda one: one[3])[1]
+
+    if not shutil.which("claude") or not newest:
+        return "no local copy of this thread" if shutil.which("claude") else "claude CLI not found"
+
+    made = subprocess.run([sys.executable, str(script), row["id"], row["title"]], capture_output=True, text=True,
+                          env={**os.environ, "CODEX_HOME": newest})
+
+    if made.returncode:
+        return made.stderr.strip() or "could not write the hand-over note"
+
+    return dict(argv=[shutil.which("claude"), ask], cwd=row["cwd"] if row["cwd"] and os.path.isdir(row["cwd"]) else str(HOME),
+                env={"CLAUDE_CONFIG_DIR": conf} if conf else {}, warn="")
 
 
 # Inside tmux a CLI gets a tmux session of its own: the client moves to it and comes back here
