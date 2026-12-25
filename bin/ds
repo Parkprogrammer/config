@@ -795,7 +795,7 @@ def tui(screen, agent, mode):
             if current["agent"] == "Codex" and mates:
                 menu = dict(row=current, items=(mates + crew)[:9], at=0)
             else:
-                notice = "handing a session over works for Codex sessions so far"
+                notice = f"nothing was done: only Codex sessions can be handed over so far, and this one is {current['agent']}"
         elif key == "r":
             threading.Thread(target=lambda: (claude_usage(), codex_usage()), daemon=True).start()
             rows, hues, used, signed, loaded = load()
