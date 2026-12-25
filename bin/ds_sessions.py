@@ -22,15 +22,19 @@ def loads(text):
 
 # A JSON object from a file; anything else, or nothing readable, is {}.
 def read_json(path):
+
     with contextlib.suppress(OSError, ValueError):
         data = json.loads(path.read_text())
         return data if isinstance(data, dict) else {}
+
     return {}
 
 
 def query(path, sql):
+
     with contextlib.suppress(sqlite3.Error), contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.3)) as db:
         return db.execute(sql).fetchall()
+
     return []
 
 
@@ -39,7 +43,9 @@ def names(): return {str(key): value for key, value in read_json(HOME / ".config
 
 
 def namer():
+
     known = names()
+
     return lambda account: known.get(account) or known.get(account[:8]) or account[:8]
 
 
@@ -51,23 +57,32 @@ def owners(state):
 
 # Rank the accounts that touched a thread: last activity (ms) > creator (1) > any mention (0).
 def codex_touches(root):
+
     seen = {}
+
     state = query(root / ".codex-global-state.sqlite",
                   "SELECT scope, key, value FROM settings WHERE scope LIKE 'electron-owner-atoms:%'")
+
     owner = owners(state)
+
     for scope, key, value in state:
         account = owner.get(scope)
+
         if not account:
             continue
+
         pairs = [(loads(pair), ms) for pair, ms in (loads(value) or {}).items()] if key == "thread-user-activity-times-v1" else []
         times = {pair[1]: ms for pair, ms in pairs if isinstance(pair, list) and len(pair) == 2}
+
         for tid in {*UUID.findall(key), *UUID.findall(str(value)), *times}:
             hit = seen.setdefault(tid, {})
             hit[account] = max(hit.get(account, 0), times.get(tid, 0))
+
     for tid, account in query(root / "state_5.sqlite",
                               "SELECT id, creator_account_id FROM threads WHERE creator_account_id IS NOT NULL"):
         hit = seen.setdefault(tid, {})
         hit[account] = max(hit.get(account, 0), 1)
+
     return seen
 
 
@@ -80,51 +95,71 @@ def signed_in(root): return (read_json(root / "auth.json").get("tokens") or {}).
 
 # One row per Codex thread, merged across profiles and SSH aliases of the same host.
 def codex(name):
+
     rows, touched, hidden, busy = {}, {}, set(), set()
+
     for profile, root in profiles():
         for tid, hit in codex_touches(root).items():
             mine = touched.setdefault(tid, {})
+
             for account, rank in hit.items():
                 mine[account] = max(mine.get(account, 0), rank)
+
         local = query(root / "state_5.sqlite", """
             SELECT id, COALESCE(NULLIF(name, ''), NULLIF(preview, ''), 'Untitled'), cwd, originator,
                    updated_at, source, 'local', archived OR attached_thread_parent_id IS NOT NULL, COALESCE(name, '') != ''
             FROM threads""")
+
         hidden |= {row[0] for row in local if row[7]}
         signed = signed_in(root)
+
         listed = query(root / "sqlite/codex.db", """
             SELECT thread_id, display_title, cwd, originator, source_updated_at, source_kind, host_id, 0, 0
             FROM local_thread_catalog WHERE missing_candidate = 0 AND source_kind != 'chatgpt'""")
+
         # The newest turn still in progress within six hours counts as busy.
         busy |= {row[0] for row in query(root / "thread_history_1.sqlite", f"""
             SELECT thread_id FROM thread_turns t
             WHERE status = 'inProgress' AND started_at > {time.time() - 21600:.0f}
               AND rollout_ordinal = (SELECT MAX(rollout_ordinal) FROM thread_turns WHERE thread_id = t.thread_id)""")}
+
         for tid, title, cwd, origin, updated, source, host, _, named in local + listed:
             row = rows.setdefault(tid, dict(id=tid, agent="Codex", via="-", hosts=[], profiles=[], homes=[],
                                             updated=0, title="Untitled", cwd=None, state="", pid=None, named=(-1, 0)))
+
             machine = LOCAL if host == "local" else host.split(":", 1)[-1]
+
             if machine not in row["hosts"]:
                 row["hosts"].append(machine)
                 row.setdefault("link", "" if host == "local" else host)
+
             if profile not in row["profiles"]:
                 row["profiles"].append(profile)
+
             row["via"] = CODEX_VIA.get(origin) or ("CLI" if source == "cli" else row["via"])
+
             if (updated or 0) >= row["updated"]:
                 row.update(cwd=cwd or row["cwd"], updated=updated or 0)
+
             # A name given in one profile beats the first words of the thread shown by a copy elsewhere.
             if title and (named, updated or 0) >= row["named"]:
                 row.update(title=title, named=(named, updated or 0))
+
         # Each profile keeps its own copy of a thread, and the copies drift apart: note every one.
         for item in local:
             rows[item[0]]["homes"].append((profile, str(root), name(signed) if signed else "", item[4] or 0))
+
     rows = {tid: row for tid, row in rows.items() if tid not in hidden}
+
     for tid, row in rows.items():
         hit = touched.get(tid, {})
+
         # Driven from the desktop app around its last update: show App, wherever it was started.
         app = row["updated"] and max(hit.values(), default=0) / 1000 >= row["updated"] - 10800
+
         row.update(accounts=[name(a) for a in sorted(hit, key=lambda a: -hit[a])], made=row["via"],
                    via="App" if app else row["via"], host=row["hosts"][0], state="busy" if tid in busy else "")
+
     return list(rows.values())
 
 
@@ -138,61 +173,83 @@ def alive(pid):
 # Claude installs as (app data, CLI config, CLI state file): the default one, then extra
 # profiles kept at ~/.claude-profiles/<name>/{desktop,claude} for a second signed-in app.
 def claude_homes():
+
     homes = [(HOME / "Library/Application Support/Claude", HOME / ".claude", HOME / ".claude.json")]
+
     return homes + [(p / "desktop", p / "claude", p / "claude/.claude.json") for p in sorted(HOME.glob(".claude-profiles/*"))]
 
 
 # Desktop sessions come from the app's metadata; live state, VS Code and CLI from the process registry.
 def claude(name):
+
     rows, by_cli, seats = {}, {}, {}
+
     for data, conf, note in claude_homes():
         home = None if conf == HOME / ".claude" else str(conf)
         me = (read_json(note).get("oauthAccount") or {}).get("accountUuid")
+
         for path in (data / "claude-code-sessions").glob("*/*/local_*.json"):
             meta = read_json(path)
+
             if not meta.get("sessionId") or meta.get("isArchived") or meta.get("transcriptUnavailable"):
                 continue
+
             host = (meta.get("sshConfig") or {}).get("sshHost") or (meta.get("remoteTarget") or {}).get("sshHost") or LOCAL
+
             row = dict(id=meta.get("cliSessionId") or meta["sessionId"], agent="Claude", via="App", host=host,
                        hosts=[host], title=meta.get("title") or "Untitled", cwd=meta.get("cwd"), state="",
                        pid=None, profiles=[], accounts=[name(path.parent.parent.name)], home=home,
                        app=meta["sessionId"], updated=(meta.get("lastActivityAt") or meta.get("createdAt") or 0) / 1000)
+
             # Only the install signed in as a record's account can show it: note where each account has it.
             if path.parent.parent.name == me:
                 seats[meta["sessionId"], row["accounts"][0]] = home
+
             # A session copied between accounts or profiles keeps the record that was used last.
             if rows.get(meta["sessionId"], {"updated": -1})["updated"] < row["updated"]:
                 rows[meta["sessionId"]] = by_cli[row["id"]] = row
+
         for path in (conf / "sessions").glob("*.json"):
             meta = read_json(path)
             sid = meta.get("sessionId")
+
             if not sid or not alive(meta.get("pid")) or meta.get("cwd") == str(PROBE):
                 continue
+
             via = CLAUDE_VIA.get(meta.get("entrypoint"), "-")
             row = rows.get(meta.get("hostSessionId")) or by_cli.get(sid)
+
             if not row:
                 row = rows[sid] = dict(id=sid, agent="Claude", via=via, host=LOCAL, hosts=[LOCAL], title="Untitled",
                                        cwd=meta.get("cwd"), updated=0, profiles=[], home=home,
                                        accounts=[name(me)] if me else [])
+
             if via != "App" or row["title"] == "Untitled":
                 row.update(via=via, title=meta.get("name") or row["title"])
+
             # A running session is being used by whoever this install is signed in as.
             if me:
                 row["accounts"] = [name(me)] + [other for other in row["accounts"] if other != name(me)]
+
             row.update(state=meta.get("status") or "idle", pid=meta.get("pid"),
                        updated=max(row["updated"], (meta.get("updatedAt") or 0) / 1000))
+
     # An app session opens in the app of the account shown on its row, when that app has its record.
     for row in rows.values():
         key = (row.get("app"), member(row))
         row.update(own=key in seats, home=seats.get(key, row["home"]))
+
     return list(rows.values())
 
 
 def collect():
+
     name = namer()
     rows = codex(name) + claude(name)
+
     for row in rows:
         row["title"] = " ".join(str(row["title"]).split()) or "Untitled"
+
     return rows
 
 
@@ -208,28 +265,38 @@ def project(row): return Path(row["cwd"]).name if row["cwd"] and Path(row["cwd"]
 
 
 def age(stamp, now):
+
     seconds = now - stamp
+
     if not stamp:
         return "-"
+
     for limit, unit, label in ((60, 1, "now"), (3600, 60, "m"), (86400, 3600, "h"), (604800, 86400, "d")):
         if seconds < limit:
             return label if unit == 1 else f"{int(seconds // unit)}{label}"
+
     return time.strftime("%m/%d", time.localtime(stamp))
 
 
 # Blocks (or accounts) with the most sessions used lately come first: last day, then week, then newest.
 def ranked(rows, now, label=block):
+
     score = {}
+
     for row in rows:
         day, week, last = score.get(label(row), (0, 0, 0))
         gap = now - row["updated"]
         score[label(row)] = (day + (gap < DAY), week + (gap < WEEK), max(last, row["updated"]))
+
     return sorted(score, key=lambda one: (one == "-", *(-value for value in score[one])))
 
 
 def order(rows, mode):
+
     rank = {label: place for place, label in enumerate(ranked(rows, time.time()))}
+
     keys = {"newest": lambda r: -r["updated"],
             "app": lambda r: (r["agent"], r["via"], r["host"], -r["updated"]),
             "agent": lambda r: (rank[block(r)], -r["updated"])}
+
     return sorted(rows, key=keys[mode])

@@ -25,30 +25,41 @@ def wide(text): return sum(size(ch) for ch in str(text) if unicodedata.category(
 
 # Pad or cut text to a display width; a tail such as "…" marks the cut.
 def fit(text, width, tail=""):
+
     chars = [ch for ch in str(text if text is not None else "") if unicodedata.category(ch)[0] != "C"]
+
     if width < 2 or sum(map(size, chars)) <= width:
         tail = ""
+
     out, used = [], 0
+
     for ch in chars:
         if used + size(ch) > width - len(tail):
             break
+
         out.append(ch)
         used += size(ch)
+
     return "".join(out) + tail + " " * max(0, width - used - len(tail))
 
 
 def wrap(text, width):
+
     lines, text = [], " ".join(str(text).split())
+
     while text and width > 0:
         head = fit(text, width).rstrip() or text[:1]
         lines.append(head)
         text = text[len(head):].lstrip()
+
     return lines or [""]
 
 
 def sizes(rows):
+
     host = min(22, max([len(r["host"]) for r in rows] + [4])) + 2
     owner = min(16, max([wide(member(r)) for r in rows] + [7])) + 2
+
     return (("AGE", 6), ("AGENT", 8), ("VIA", 9), ("ACCOUNT", owner), ("HOST", host), ("STATE", 6))
 
 
@@ -56,9 +67,11 @@ def cells(row, now): return age(row["updated"], now), row["agent"], row["via"], 
 
 
 def details(row, now):
+
     stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(row["updated"])) if row["updated"] else "-"
     others = ", ".join(row["accounts"][1:])
     alias = ", ".join(row["hosts"][1:])
+
     fields = [("TASK", row["title"]), ("PROJECT", project(row) or "-"),
               ("AGENT", f"{row['agent']} / {row['via']}"
                         + (f"  (started in {row['made']})" if row.get("made", "-") not in ("-", row["via"]) else "")),
@@ -66,54 +79,70 @@ def details(row, now):
               ("HOST", row["host"] + (f"  (alias {alias})" if alias else "")),
               ("STATE", (row["state"] or "-") + (f"  pid {row['pid']}" if row["pid"] else "")),
               ("UPDATED", f"{stamp}  ({age(row['updated'], now)})"), ("PATH", row["cwd"] or "-")]
+
     copies = sorted(row.get("homes") or [], key=lambda one: -one[3])
+
     if copies:
         fields.append(("COPIES", ", ".join(f"{one[0]} {age(one[3], now)}" for one in copies)
                        + ("  (each profile has its own copy)" if len(copies) > 1 else "")))
     elif row["profiles"]:
         fields.append(("PROFILE", ", ".join(row["profiles"])))
+
     return fields + [("ID", row["id"])]
 
 
 # Plain table for pipes, phones over SSH, and --once.
 def show(rows, mode):
+
     now = time.time()
     rows = order(rows, mode)
     layout = sizes(rows)
     print("".join(fit(label, width) for label, width in layout) + "PROJECT / TASK")
+
     for row in rows:
         task = " / ".join(part for part in (project(row), row["title"]) if part)
         print("".join(fit(value, width) for value, (_, width) in zip(cells(row, now), layout)) + fit(task, 80, "…").rstrip())
+
     if not rows:
         print("No sessions found.")
 
 
 # A block per agent by default, [s] for one flat table; two-line rows when narrow. Right opens a session.
 def tui(screen, agent, mode):
+
     with contextlib.suppress(curses.error):
         curses.curs_set(0)
+
     paint, glow = {}, {}
+
     if curses.has_colors():
         curses.start_color()
         back = curses.COLOR_BLACK
+
         with contextlib.suppress(curses.error):
             back = curses.use_default_colors() or -1
+
         rich = curses.COLORS >= 256
+
         for index, (key, pair) in enumerate([(None, (-1, -1)), *COLORS.items(), *enumerate(ACCOUNT_COLORS)], 1):
             color = pair[0] if rich else pair[1]
             color = color if color >= 0 or back < 0 else curses.COLOR_WHITE
             curses.init_pair(index, color, back)
             paint[key] = curses.color_pair(index)
+
             # The selected row keeps its colors on a gray band.
             if rich:
                 curses.init_pair(index + 40, color, BAND)
                 glow[key] = curses.color_pair(index + 40)
+
         if not rich:
             paint["dim"] = paint["faint"] = curses.A_DIM
 
     def ink(key, picked=False, extra=0):
+
         if picked:
             return glow[key] | extra if key in glow else curses.A_REVERSE
+
         return paint.get(key, curses.A_DIM if key in ("dim", "faint") else 0) | extra
 
     # Mouse: wheel moves, click selects, a block's edge can be dragged; old ncurses reports
@@ -121,28 +150,35 @@ def tui(screen, agent, mode):
     down = getattr(curses, "BUTTON5_PRESSED", curses.REPORT_MOUSE_POSITION)
 
     def mouse(on):
+
         with contextlib.suppress(curses.error):
             curses.mousemask(curses.ALL_MOUSE_EVENTS | curses.REPORT_MOUSE_POSITION if on else 0)
             curses.mouseinterval(0)
+
         print("\033[?1002h" if on else "\033[?1002l", end="", flush=True)
 
     mouse(True)
 
     # Without a Mac desktop (a phone over SSH): leave the screen, run the CLI here, come back when it ends.
     def launch(plan):
+
         mouse(False)
         curses.def_prog_mode()
         curses.endwin()
         print("ds: " + " ".join([f"{key}={value}" for key, value in plan["env"].items()] + [shlex.join(plan["argv"])]))
         held = signal.signal(signal.SIGINT, lambda *_: None)
+
         try:
             code = subprocess.call(plan["argv"], cwd=plan["cwd"], env={**os.environ, **plan["env"]})
         except OSError as error:
             code = error
+
         signal.signal(signal.SIGINT, held)
+
         with contextlib.suppress(EOFError, KeyboardInterrupt):
             if code:
                 input(f"ds: ended with {code}; press Enter to return ")
+
         curses.reset_prog_mode()
         screen.clear()
         screen.refresh()
@@ -166,9 +202,11 @@ def tui(screen, agent, mode):
     tab = via = chosen = None
     detail, typing, find, offset, last, opened, pointer, gauge = False, False, "", 0, 0, set(), True, True
     notice, armed, menu, pending = "", None, None, None
+
     # Rows shown per block once its edge has been dragged; kept between runs.
     heights = {label: size for label, size in read_json(PROBE / "blocks.json").items() if isinstance(size, int)}
     held, grab = False, None
+
     while True:
         now = time.time()
         height, width = screen.getmaxyx()
@@ -176,10 +214,13 @@ def tui(screen, agent, mode):
         grouped, edge = mode == "agent", width - 1
 
         def put(y, x, text, span, attr=0, tail=""):
+
             span = min(span, edge - x)
+
             if 0 <= y < height and span > 0:
                 with contextlib.suppress(curses.error):
                     screen.addstr(y, x, fit(text, span, tail), attr)
+
             return x + max(span, 0)
 
         def say(y, x, text, attr=0): return put(y, x, text, wide(text), attr)
@@ -192,9 +233,11 @@ def tui(screen, agent, mode):
         # A hand-over that was waiting for a sign-in goes through as soon as the account is there.
         if pending and now - pending["since"] > 1800:
             pending = None
+
         if pending:
             plan = transfer(pending["row"], pending["label"], namer())
             other = signed_in(pending["root"])
+
             if isinstance(plan, dict):
                 subprocess.run(plan["go"], check=False)
                 notice, pending = f"handed over: opened in {plan['where']}", None
@@ -204,34 +247,47 @@ def tui(screen, agent, mode):
 
         # Filters: agent, app surface and search first, so counts match what is shown.
         needle = find.lower()
+
         pool = [r for r in rows if (not agent or r["agent"].lower() == agent) and (not via or r["via"] == via)
                 and (not needle or needle in f"{r['title']} {project(r)} {r['host']} {block(r)} {member(r)}".lower())]
+
         tabs = [None] + (ranked(pool, now) if grouped else ranked(rows, now, member))
+
         if tab not in tabs:
             tab = None
+
         spare = sorted({member(r) for r in rows} - {*hues, "-"})
         shade = {label: place % len(ACCOUNT_COLORS) for place, label in enumerate(hues + spare)}
+
         # Accounts may still take different work: each row says which one used it last.
         badge = max([wide(member(r)) + 2 for r in rows if member(r) != "-"], default=0)
 
         # Items: per account the newest few with the rest folded, or one flat list.
         items, blocks = [], {}
+
         for label in tabs[1:] if grouped else [tab]:
             mine = order([r for r in pool if label is None or (block(r) if grouped else member(r)) == label],
                          "newest" if grouped else mode)
+
             fresh = [r for r in mine if now - r["updated"] < WEEK][:5] or mine[:1]
             fresh = mine[:heights[label]] if label in heights else fresh
             shown = fresh if grouped and not needle and label not in opened else mine
             blocks[label] = mine
+
             if grouped:
                 items.append(("head", label, len(mine)))
+
             items += [("row", r["id"], r) for r in shown]
+
             if grouped and not needle and len(mine) > len(fresh):
                 items.append(("more", label, len(mine) - len(shown)))
+
         picks = [i for i, item in enumerate(items) if item[0] in ("row", "more")]
         index = next((i for i in picks if items[i][:2] == chosen), None)
+
         if index is None and picks:
             index = min(picks, key=lambda i: abs(i - last))
+
         chosen, last = (items[index][:2], index) if picks else (None, 0)
         current = items[index][2] if picks and items[index][0] == "row" else None
 
@@ -242,12 +298,15 @@ def tui(screen, agent, mode):
         room = width - side - (2 if side else 0)
         table = room >= (64 if grouped else 90)
         below = min(len(fields) + 1, max(0, height - 8)) if fields and not side else 0
+
         # Usage above the list ([u] hides it): a card per account, wrapping to two rows; when they
         # do not fit, one line per account.
         known = {**{mate: snap.get("agent") for mate, snap in used.items()}, **signed}
         roster = hues + spare + sorted({*known} - {*hues, *spare})
+
         people = [(kind, mate) for kind in dict.fromkeys(label.split()[0] for label in ranked(rows, now))
                   for mate in roster if known.get(mate) == kind]
+
         people = people if gauge else []
         tiers = -(-len(people) // max(1, (width - 2) // 20))
         cards = 0 < tiers <= 2 and height >= 20
@@ -258,33 +317,44 @@ def tui(screen, agent, mode):
         body = max(1, height - top - 1 - below)
         tall = [1 if table or item[0] != "row" else 2 for item in items]
         tops = list(accumulate([0] + tall))
+
         if picks:
             lead = index - (index > 0 and items[index - 1][0] == "head")
             offset = max(min(offset, tops[lead]), tops[index] + tall[index] - body)
+
         offset = max(0, min(offset, tops[-1] - body))
 
         # Title, and account tabs for the flat list.
         active = sum(r["state"] == "busy" for r in rows)
         seen = sum(item[0] == "row" for item in items)
         head = f"ds  {len(pool) if grouped else seen}/{len(rows)} sessions  {active} busy" + ("" if grouped else f"  sort:{mode}")
+
         keys = ("[↑↓] move [1-9] block [→] open [i]nfo [o] more [/] find [s] list [q]uit" if grouped else
                 "[↑↓] move [→] open [i]nfo [Tab] account [/] find [s]ort [q]uit")
+
         roomy = len(head) + len(keys) + 3 < width
         put(0, 0, head, width, curses.A_BOLD)
+
         if roomy:
             say(0, width - 1 - len(keys), keys, ink("dim"))
+
         if not grouped:
             labels = [f"{ {None: 'All', '-': 'unknown'}.get(label, label)} {sum(label is None or member(r) == label for r in pool)}"
                       for label in tabs]
+
             start = 0
+
             while sum(wide(label) + 3 for label in labels[start:tabs.index(tab) + 1]) > width - 1:
                 start += 1
+
             x = 0
+
             for label, text in list(zip(tabs, labels))[start:]:
                 attr = curses.A_REVERSE | curses.A_BOLD if label == tab else ink(shade.get(label, "dim"))
                 x = say(1, x, f" {text} ", attr) + 1
 
         plates = []
+
         for place, (kind, mate) in enumerate(people if cards else []):
             span = min(30, (width - 2) // per)
             x0, y, snap = 1 + place % per * span, first + 3 * (place // per), used.get(mate) or {}
@@ -294,46 +364,62 @@ def tui(screen, agent, mode):
             x = put(y, x0, mate, min(wide(mate), span - 4), ink(shade.get(mate, None), extra=curses.A_BOLD), "…")
             put(y, x, " ●" if mate in signed else "", 2, ink("busy"))
             note = "reset since the last reading" if snap.get("windows") else "no reading yet"
+
             if best:
                 heat, full = warmth(best["share"]), min(span - 8, round(best["share"] / 100 * (span - 8)))
                 x = say(y + 1, x0, "█" * full, ink(heat))
                 x = say(y + 1, x, "░" * (span - 8 - full), ink("faint"))
                 say(y + 1, x, f" {best['share']:3.0f}%", ink(heat, extra=curses.A_BOLD))
+
                 # The bar is the fullest limit; the line under it names every limit of the account.
                 ends = {round(w["resets"] / 60) for w in live if w["resets"]}
+
                 note = " · ".join(
                     w["label"].replace(" week", "") + (f" {w['share']:.0f}%" if len(live) > 1 else "")
                     + (f" ({lasting(w['resets'] - now)})" if w["resets"] and len(ends) > 1 else "") for w in live)
+
                 note += f" · {lasting(min(ends) * 60 - now)}" if len(ends) == 1 else ""
+
                 # A card too narrow for the whole list falls back to the fullest limit alone.
                 if wide(note) > span - 2:
                     note = best["label"] + (f" · {lasting(best['resets'] - now)}" if best["resets"] else "")
+
             x = put(y + 2, x0, note, min(wide(note), span - 2), ink("dim"), "…")
             stale = f"  {age(snap['at'], now)} ago" if snap.get("at") and now - snap["at"] > 600 else ""
+
             if stale and x + wide(stale) <= x0 + span - 1:
                 say(y + 2, x, stale, ink("faint"))
+
         for line, (kind, mate) in enumerate(panel):
             y, snap = first + line, used.get(mate) or {}
             spans_, lead = limits(mate), not line or panel[line - 1][0] != kind
             x = put(y, 1, kind if lead else "", 8, ink(kind, extra=curses.A_BOLD)) if width >= 64 else 1
             x = put(y, x, mate, max(wide(one) for _, one in panel) + 2, ink(shade.get(mate, None)))
+
             if spans_ and width >= 64:
                 peak = max(w["share"] for w in spans_)
                 full = min(10, round(peak / 10))
                 x = say(y, x, "█" * full, ink(warmth(peak)))
                 x = say(y, x, "░" * (10 - full) + " ", ink("faint"))
+
             ends = {round(w["resets"] / 60) for w in spans_ if w["resets"]}
+
             for place, w in enumerate(spans_):
                 x = say(y, x, " · " if place else "", ink("faint"))
                 x = say(y, x, f"{w['share']:{4 * (not place)}.0f}% {w['label']}", ink(warmth(w["share"]), extra=curses.A_BOLD))
+
                 if w["resets"] and len(ends) > 1:
                     x = say(y, x, f" ({lasting(w['resets'] - now)})", ink("dim"))
+
             if len(ends) == 1:
                 left = lasting(ends.pop() * 60 - now)
                 x = say(y, x, f" · resets in {left}" if width >= 64 else f" · {left} left", ink("dim"))
+
             if snap.get("windows") and not spans_:
                 x = say(y, x, "limit has reset since the last reading", ink("dim"))
+
             x = say(y, x, "   signed in" if mate in signed else "", ink(None))
+
             if snap.get("at") and now - snap["at"] > 600:
                 say(y, x, f"   {age(snap['at'], now)} ago", ink("faint"))
 
@@ -341,80 +427,106 @@ def tui(screen, agent, mode):
         layout = sizes(rows)
         reach = min(16, max([wide(r["host"]) for r in rows if r["host"] != LOCAL] + [0]))
         edge, hits, heads = min(room, width - 1), {}, [i for i, item in enumerate(items) if item[0] == "head"]
+
         if table and not grouped:
             x = 0
+
             for label, span in layout:
                 x = put(top - 1, x, label, span, ink("dim", extra=curses.A_UNDERLINE))
+
             put(top - 1, x, "PROJECT / TASK", room - x, ink("dim", extra=curses.A_UNDERLINE))
+
         for i, item in enumerate(items):
             y, picked = top + tops[i] - offset, i == index
+
             if y < top or y + tall[i] > top + body:
                 continue
+
             for line in range(tall[i]):
                 hits[y + line] = i
+
                 if picked:
                     put(y + line, 0, "", room, ink(None, True))
+
             if item[0] == "head":
                 place = heads.index(i) + 1
+
                 x = say(y, 0, f" {place} {item[1]} " if place < 10 else f" {item[1]} ",
                         ink(item[1].split()[0], extra=curses.A_REVERSE | curses.A_BOLD))
+
                 x = say(y, x, f"  {item[2]} session{'s' * (item[2] != 1)} ", ink("dim"))
                 put(y, x, "─" * room, room - x, ink("faint"))
                 continue
+
             if item[0] == "more":
                 put(y, 11 if table else 4, f"… {item[2]} more" if item[2] else "↑ fold", room, ink("dim", picked))
                 continue
+
             row = item[2]
             far, name, stale = row["host"] != LOCAL, project(row), now - row["updated"] > WEEK
             hint = {"VS Code": "vscode", "CLI": "cli"}.get(row["via"], "faint")
             sign = {"busy": ("●", "busy"), "": ("", None)}.get(row["state"], ("○", "dim"))
 
             def task(y, x, extra=0):
+
                 if name:
                     x = put(y, x, name, min(wide(name), 28), ink("project", picked), "…")
                     x = say(y, x, " / ", ink("faint", picked))
+
                 put(y, x, row["title"], room - x, ink("dim" if stale else None, picked, extra), "…")
 
             if grouped and table:
                 x = put(y, 0, f"{age(row['updated'], now):>7}", 9, ink("dim", picked))
                 x = put(y, x, sign[0], 2, ink(sign[1], picked))
                 x = put(y, x, row["via"], 9, ink(hint, picked))
+
                 x = put(y, x, "" if member(row) == "-" else member(row), badge,
                         ink(shade.get(member(row), "dim"), picked), "…")
+
                 x = put(y, x, row["host"] if far else "", reach, ink("remote", picked), "…")
                 task(y, x + 2 * bool(reach))
             elif table:
                 styles = ("dim", row["agent"], hint, shade.get(member(row), "dim"), "remote", sign[1])
                 x = 0
+
                 for slot, (value, (_, span), key) in enumerate(zip(cells(row, now), layout, styles)):
                     x = put(y, x, "" if slot == 4 and not far else value, span,
                             ink(key, picked, curses.A_BOLD * (slot in (1, 5))))
+
                 task(y, x)
             else:
                 task(y, put(y, 0, sign[0], 2, ink(sign[1], picked)), curses.A_BOLD)
                 facts = [(age(row["updated"], now), "dim"), (row["via"], hint), (row["host"] if far else "", "remote")]
+
                 if not grouped:
                     facts[1:1] = [(row["agent"], row["agent"])]
+
                 if member(row) != "-":
                     facts[-1:-1] = [(member(row), shade.get(member(row), "dim"))]
+
                 x = 4
+
                 for value, key in facts:
                     if value:
                         x = say(y + 1, x, value, ink(key, picked)) + 2
+
         if not picks:
             put(top, 0, "No sessions match.", room, ink("dim"))
+
         edge = width - 1
 
         # Details: side pane when wide, bottom pane otherwise.
         if fields:
             edge_top = top - (table and not grouped)
             x0, y0, span = (room + 2, edge_top, side - 1) if side else (0, height - 1 - below, width - 1)
+
             if side:
                 for y in range(edge_top, height - 1):
                     put(y, room, "|", 1, ink("faint"))
             else:
                 put(y0, 0, "─" * width, width, ink("faint"))
                 y0 += 1
+
             for label, value in fields:
                 for extra, part in enumerate(wrap(value, span - 9)[:3]):
                     if y0 < height - 1:
@@ -424,40 +536,50 @@ def tui(screen, agent, mode):
 
         # Hand-over menu: the accounts of the session's agent, drawn over the list.
         taps = {}
+
         if menu:
             span = max(wide(one) for one in menu["items"]) + 2
             lines = [f' Hand over "{menu["row"]["title"]}" to']
+
             for place, mate in enumerate(menu["items"], 1):
                 best = max(limits(mate), key=lambda w: w["share"], default=None)
+
                 lines.append(f" {place}  {fit(mate, span)}{fit(f'{best['share']:.0f}% of {best['label']}' if best else 'no reading', 18)}"
                              + ("signed in" if mate in signed else "not signed in: opens a sign-in window"))
+
             lines.append(" [1-9] choose   [Esc] cancel")
             box = min(width - 2, max(map(wide, lines)) + 2)
             x0, y0 = max(0, (width - box) // 2), max(1, (height - len(lines)) // 2)
+
             for line, text in enumerate(lines):
                 put(y0 + line, x0, text, box, ink(None, True, curses.A_BOLD * (line == 0)) if glow else curses.A_REVERSE, "…")
                 taps.update({y0 + line: line} if 0 < line < len(lines) - 1 else {})
 
         # Footer: search prompt while typing, else the active filters and remaining keys.
         scope = "  ".join(part for part in (agent, via, f"/{find}" if find else "") if part) or "all"
+
         foot = (f"/{find}_   [Enter] keep  [Esc] clear" if typing else notice if notice else
                 f"[Tab] next  [d]esktop [v]scode [c]li  [x] codex/claude  [a]ll  [t]ransfer  [u]sage  [m]ouse {'on' if pointer else 'off'}"
                 f"  [←] back  [r]efresh   showing: {scope}"
                 if roomy else f"showing: {scope}   [a]ll to clear" if scope != "all" else
                 "[→] open [o] more [/] find [s] list [q]uit" if grouped else
                 "[→] open [Tab] account [/] find [s]ort [q]uit")
+
         put(height - 1, 0, foot, width, curses.A_BOLD if typing or notice else ink("dim"))
         screen.refresh()
 
         # Input: reload every few seconds while idle so state, age and account order stay current.
         screen.timeout(1000)
+
         try:
             key = screen.get_wch()
         except curses.error:
             if now - loaded >= 5 or FRESH.is_set():
                 FRESH.clear()
                 rows, hues, used, signed, loaded = load()
+
             continue
+
         if typing:
             if key in ("\n", "\r", curses.KEY_ENTER):
                 typing = False
@@ -467,16 +589,21 @@ def tui(screen, agent, mode):
                 find = find[:-1]
             elif isinstance(key, str) and key.isprintable():
                 find += key
+
             continue
+
         if menu:
             pick = int(key) if isinstance(key, str) and key.isdigit() else None
+
             if key == curses.KEY_MOUSE:
                 with contextlib.suppress(curses.error):
                     _, mx, my, _, button = curses.getmouse()
                     pick = taps.get(my) if button & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED) else None
+
             if pick and pick <= len(menu["items"]):
                 row, label, menu = menu["row"], menu["items"][pick - 1], None
                 plan = transfer(row, label, namer())
+
                 if plan is None:
                     # Nobody is signed in as that account: open its own profile on the sign-in screen.
                     root = own_profile(label)
@@ -490,30 +617,39 @@ def tui(screen, agent, mode):
                     notice = f"handed over: opened in {plan['where']}"
             elif key != curses.KEY_MOUSE and pick is None:
                 menu = None
+
             continue
+
         # A click picks the row under it; on the picked row it opens it, on a header or "more" it folds.
         # A button release or any other mouse report is not a key press: it leaves messages alone.
         spot = fold = hidden = None
+
         if key == curses.KEY_MOUSE:
             try:
                 _, mx, my, _, button = curses.getmouse()
             except curses.error:
                 continue
+
             press = button & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED)
             rim = hits.get(my) if press and grouped and not needle and mx < room else None
+
             # The edge of a block is the header under it, or its own "more" line.
             if rim is not None and (items[rim][0] == "more" or rim > heads[0] and items[rim][0] == "head"):
                 label = items[rim][1] if items[rim][0] == "more" else items[max(i for i in heads if i < rim)][1]
                 base = sum(item[0] == "row" and block(item[2]) == label for item in items)
                 held, grab = True, dict(label=label, x=mx, y=my, base=base, moved=False)
                 continue
+
             # While the button is down, position reports are the pointer moving, not the wheel:
             # on a block's edge it resizes that block, and letting go in place is a plain click.
             tap = False
+
             if held and not press and not button & curses.BUTTON4_PRESSED:
                 pull, lift = grab, button & curses.BUTTON1_RELEASED
+
                 if lift:
                     held, grab = False, None
+
                 if pull and lift and pull["moved"]:
                     with contextlib.suppress(OSError):
                         PROBE.mkdir(parents=True, exist_ok=True)
@@ -523,39 +659,53 @@ def tui(screen, agent, mode):
                 elif pull:
                     full = len(blocks.get(pull["label"], []))
                     size = max(0, min(full, pull["base"] + (my - pull["y"]) // (1 if table else 2)))
+
                     if pull["moved"] or size != pull["base"]:
                         pull["moved"], heights[pull["label"]] = True, size
                         opened.discard(pull["label"])
                         chosen, notice = ("more", pull["label"]), f"{pull['label']}: showing {size} of {full}"
+
                 if not tap:
                     continue
             else:
                 held, grab = bool(press), None
+
             key = curses.KEY_UP if button & curses.BUTTON4_PRESSED else curses.KEY_DOWN if button & down else None
+
             if key is None and not press and not tap:
                 continue
         else:
             button, held, grab = 0, False, None
+
         notice, primed, armed = "", armed, None
+
         if button:
             click = key is None
+
             # A click on an account card brings up that account's own app.
             plate = next((one for one in plates if one[0] <= my <= one[1] and one[2] <= mx <= one[3]), None) if click else None
+
             if plate:
                 go = account_app(plate[4], plate[5], namer()) if sys.platform == "darwin" and not os.environ.get("SSH_CONNECTION") else None
                 subprocess.run(go or ["true"], check=False)
                 notice = f"opened the {plate[4]} app as {plate[5]}" if go else f"no app to open for {plate[5]} from here"
                 continue
+
             if click and mx < room:
                 spot = hits.get(my)
+
         leap = max(1, body // (1 if table else 2))
+
         move = {curses.KEY_DOWN: 1, "j": 1, curses.KEY_UP: -1, "k": -1, curses.KEY_NPAGE: leap, " ": leap,
                 curses.KEY_PPAGE: -leap, "b": -leap, curses.KEY_HOME: -len(items), "g": -len(items),
                 curses.KEY_END: len(items), "G": len(items)}.get(key)
+
         folder = picks and items[index][0] == "more"
         go = key in (curses.KEY_RIGHT, "l", "\n", "\r", curses.KEY_ENTER)
+
         if spot is not None:
             kind, label = items[spot][:2]
+
             if kind == "row":
                 go, chosen = chosen == (kind, label), (kind, label)
             else:
@@ -577,12 +727,15 @@ def tui(screen, agent, mode):
             # Tab steps through accounts, a digit jumps straight to one (0 is All in the flat list).
             turn = 1 if key == "\t" else -1
             here = max(sum(i < index for i in heads) - 1, 0) if picks else 0
+
             if not grouped:
                 goal = int(key) if isinstance(key, str) and key.isdigit() else tabs.index(tab) + turn
+
                 if key in ("\t", curses.KEY_BTAB) or goal < len(tabs):
                     tab, chosen, offset, last = tabs[goal % len(tabs)], None, 0, 0
             elif heads:
                 goal = int(key) - 1 if isinstance(key, str) and key.isdigit() else (here + turn) % len(heads)
+
                 if 0 <= goal < len(heads):
                     chosen, offset = items[min(i for i in picks if i > heads[goal])][:2], tops[-1]
         elif key in ("d", "v", "c"):
@@ -604,6 +757,7 @@ def tui(screen, agent, mode):
             gauge = not gauge
         elif key == "t" and current:
             mates = [mate for mate in roster if known.get(mate) == "Codex"]
+
             if current["agent"] == "Codex" and mates:
                 menu = dict(row=current, items=mates[:9])
             else:
@@ -611,9 +765,11 @@ def tui(screen, agent, mode):
         elif key == "r":
             threading.Thread(target=lambda: (claude_usage(), codex_usage()), daemon=True).start()
             rows, hues, used, signed, loaded = load()
+
         # Right, Enter or a second click opens the session in a new window; risky cases ask twice.
         if go and current and fold is None:
             plan = opener(current)
+
             if isinstance(plan, str):
                 notice = plan
             elif plan["warn"] and primed != current["id"]:
@@ -628,9 +784,11 @@ def tui(screen, agent, mode):
             else:
                 window(plan)
                 notice = "opened in a new Terminal window"
+
         # Unfolding keeps the cursor on the first newly shown row; folding puts it on the "more" line.
         if fold is not None:
             opened ^= {fold}
+
             if fold not in opened:
                 chosen = ("more", fold)
             elif hidden:
@@ -638,14 +796,17 @@ def tui(screen, agent, mode):
 
 
 def main():
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("agent", nargs="?", choices=("codex", "claude"))
     parser.add_argument("--json", action="store_true", help="print session data as JSON")
     parser.add_argument("--once", action="store_true", help="print a plain table and exit")
     parser.add_argument("--sort", choices=SORTS, help="default: agent blocks on screen, newest when printing")
     args = parser.parse_args()
+
     if not args.json and not args.once and sys.stdin.isatty() and sys.stdout.isatty():
         os.environ.setdefault("ESCDELAY", "25")
+
         # Ctrl+C quits like q, without a traceback.
         try:
             return curses.wrapper(tui, args.agent, args.sort or SORTS[0])
@@ -653,7 +814,9 @@ def main():
             return
         finally:
             print("\033[?1002l", end="", flush=True)
+
     rows = [r for r in collect() if not args.agent or r["agent"].lower() == args.agent]
+
     if args.json:
         print(json.dumps(order(rows, args.sort or "newest"), ensure_ascii=False, indent=2))
     else:
