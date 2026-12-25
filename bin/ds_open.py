@@ -272,6 +272,23 @@ def handoff(row, kind, home):
                 env={{"Claude": "CLAUDE_CONFIG_DIR", "Codex": "CODEX_HOME"}[kind]: str(home)} if home else {})
 
 
+# VS Code: its window on the session's folder (over Remote-SSH for a server), then a link that its
+# Claude or Codex extension opens the session with. The extensions run as the default installs.
+def vscode(row):
+
+    code, far = shutil.which("code"), row["host"] != LOCAL
+    known = any((HOME / ".claude/projects").glob(f"*/{row['id']}.jsonl")) if row["agent"] == "Claude" else "default" in row["profiles"]
+
+    if not code or not (far or known):
+        return "VS Code's own account has no copy of this session" if code else "the code command is not on PATH"
+
+    folder = [code, "--remote", f"ssh-remote+{row['host']}", row["cwd"] or "/"] if far else [code, row["cwd"] or str(HOME)]
+    link = f"vscode://anthropic.claude-code/open?session={row['id']}" if row["agent"] == "Claude" else f"vscode://openai.chatgpt/local/{row['id']}"
+
+    return dict(go=["sh", "-c", f"({shlex.join(folder)} && sleep 2 && open {shlex.quote(link)}) >/dev/null 2>&1 &"], where="VS Code",
+                warn="a turn is running elsewhere; this starts a second copy" if row["state"] == "busy" else "")
+
+
 # Inside tmux a CLI gets a tmux session of its own: the client moves to it and comes back here
 # when the CLI ends. With no plan it only goes to that session if it is already open.
 def tmux_session(row, plan=None):

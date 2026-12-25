@@ -4,7 +4,7 @@
 import argparse, contextlib, curses, json, os, shlex, shutil, signal, subprocess, sys, threading, time, unicodedata
 from itertools import accumulate
 
-from ds_open import account_app, codex_app, handoff, holders, opener, own_profile, tmux_session, transfer, window
+from ds_open import account_app, codex_app, handoff, holders, opener, own_profile, tmux_session, transfer, vscode, window
 from ds_sessions import HOME, LOCAL, PROBE, WEEK, age, block, claude_homes, collect, member, names, namer, order, project, ranked, read_json, signed_in
 from ds_usage import FRESH, PLAN, claude_usage, codex_usage, keep, lasting, usage
 
@@ -198,6 +198,19 @@ def tui(screen, agent, mode):
         window(plan)
 
         return "opened in a new Terminal window"
+
+    # Carry out a plan from the list or the menu; a string says why it cannot be done.
+    def carry(plan, row):
+
+        if isinstance(plan, str) or "argv" in plan:
+            return plan if isinstance(plan, str) else cli(plan, row)
+
+        if sys.platform != "darwin" or os.environ.get("SSH_CONNECTION") or not shutil.which("open"):
+            return "this opens in a desktop app; do it on the Mac"
+
+        subprocess.run(plan["go"], check=False)
+
+        return f"opened in {plan['where']}"
 
     # Account colors follow the order of the names file, so they stay put when blocks reorder.
     def load(): return collect(), list(dict.fromkeys(names().values())), *usage(namer()), time.time()
@@ -559,7 +572,10 @@ def tui(screen, agent, mode):
             # The session's own agent first, then a line and the other one; a number on each, the line has none.
             for place, (kind, mate, _) in enumerate(menu["items"], 1):
                 best = max(limits(mate), key=lambda w: w["share"], default=None)
-                state = "signed in" if mate in signed else "signed in there" if mate not in known else "opens a sign-in window"
+
+                state = ("" if kind == "Open" else "signed in" if mate in signed else
+                         "signed in there" if mate not in known else "opens a sign-in window")
+
                 lines += [""] if place > 1 and kind != menu["items"][place - 2][0] else []
                 marks[len(lines)] = place
                 lines.append(f" {place}  {fit(mate, span)}{fit(f'{best['share']:.0f}% of {best['label']}' if best else 'no reading' if mate in known else '', 18)}{state}")
@@ -567,6 +583,7 @@ def tui(screen, agent, mode):
             lines.append(" [↑↓] move   [Enter] choose   [Esc] cancel")
             box = min(width - 2, max(map(wide, lines)) + 2)
             x0, y0 = max(0, (width - box) // 2), max(1, (height - len(lines)) // 2)
+            menu["box"] = (y0, y0 + len(lines) - 1, x0, x0 + box - 1)
 
             for line, text in enumerate(lines):
                 look = ink(None, True, curses.A_BOLD * (line == 0)) if glow else curses.A_REVERSE
@@ -625,28 +642,33 @@ def tui(screen, agent, mode):
             if key == curses.KEY_MOUSE:
                 with contextlib.suppress(curses.error):
                     _, mx, my, _, button = curses.getmouse()
-                    pick = taps.get(my) if button & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED) else None
+                    press, box = button & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED), menu.get("box", (0, 0, 0, 0))
+                    pick = taps.get(my) if press else None
 
-            if pick and pick <= len(menu["items"]):
-                row, (kind, label, home), menu = menu["row"], menu["items"][pick - 1], None
+                    # A click outside the box puts it away.
+                    if press and not (box[0] <= my <= box[1] and box[2] <= mx <= box[3]):
+                        menu = None
 
-                # A Codex thread moves between Codex accounts as it is; anything else starts a new session from a note.
+            if menu and pick and pick <= len(menu["items"]):
+                row, (kind, label, home), sure = menu["row"], menu["items"][pick - 1], menu.get("sure") == pick
+
+                # A Codex thread moves between Codex accounts as it is; another agent or account starts a
+                # new session from a note; a place (App, CLI, VS Code) opens the same session there.
                 moved = kind == row["agent"] == "Codex"
-                plan = transfer(row, label, namer()) if moved else handoff(row, kind, home)
 
-                if not moved:
-                    notice = plan if isinstance(plan, str) else cli(plan, dict(row, title=f"{row['title']} {kind.lower()}")) or notice
-                elif plan is None:
+                plan = ((vscode(row) if label == "VS Code" else opener(dict(row, via=label if label == "App" else "CLI"))) if kind == "Open" else
+                        transfer(row, label, namer()) if moved else handoff(row, kind, home))
+
+                if plan is None:
                     # Nobody is signed in as that account: open its own profile on the sign-in screen.
-                    root = own_profile(label)
+                    root, menu = own_profile(label), None
                     subprocess.run(codex_app(root) or ["true"], check=False)
                     pending = dict(row=row, label=label, root=root, since=now)
                     notice = f"sign in as {label} in its window; it goes on then"
-                elif isinstance(plan, str):
-                    notice = plan
+                elif not isinstance(plan, str) and plan["warn"] and not sure:
+                    menu["sure"], notice = pick, f"{plan['warn']}  -  choose it again to go on"
                 else:
-                    subprocess.run(plan["go"], check=False)
-                    notice = f"opened in {plan['where']}"
+                    menu, notice = None, carry(plan, row if moved or kind == "Open" else dict(row, title=f"{row['title']} {kind.lower()}"))
             elif key != curses.KEY_MOUSE and pick is None:
                 menu = None
 
@@ -795,12 +817,17 @@ def tui(screen, agent, mode):
 
             # The accounts that can take it: every Codex account for a Codex thread (it moves as it is),
             # else the signed-in ones (a new session from a note); on a server, whoever is signed in there.
+            # Then the other places the same session can open in.
             codex = [("Codex", mate, next(iter(holders(mate, name)), None)) for mate in roster if known.get(mate) == "Codex"]
             claude = [("Claude", mate, dens[mate]) for mate in roster if mate in dens]
             mine = codex if current["agent"] == "Codex" else [one for one in claude if one[1] != member(current)]
             rest = [one for one in (claude if other == "Claude" else codex) if one[1] in signed]
             far = [(other, f"{'Claude Code' if other == 'Claude' else 'Codex'} on {current['host']}", None)]
-            items = (mine + rest if current["host"] == LOCAL else mine * (other == "Claude") + far)[:9]
+
+            ways = [("Open", way, None) for way in ("App", "CLI", "VS Code")
+                    if way != current["via"] and (way != "App" or current["agent"] == "Codex" or current.get("app"))]
+
+            items = (mine + rest if current["host"] == LOCAL else mine * (other == "Claude") + far)[:9 - len(ways)] + ways
             menu, notice = (dict(row=current, items=items, at=0), "") if items else (None, "no account to hand this over to")
         elif key == "r":
             threading.Thread(target=lambda: (claude_usage(), codex_usage()), daemon=True).start()
@@ -811,19 +838,12 @@ def tui(screen, agent, mode):
             plan = opener(current)
             inside = not isinstance(plan, str) and "argv" in plan and os.environ.get("TMUX")
 
-            if isinstance(plan, str):
-                notice = plan
-            elif inside and tmux_session(current):
+            if inside and tmux_session(current):
                 notice = "back in its tmux session"
-            elif plan["warn"] and primed != current["id"]:
+            elif not isinstance(plan, str) and plan["warn"] and primed != current["id"]:
                 notice, armed = f"{plan['warn']}  -  press again to open it anyway", current["id"]
-            elif "argv" in plan:
-                notice = cli(plan, current)
-            elif sys.platform != "darwin" or os.environ.get("SSH_CONNECTION") or not shutil.which("open"):
-                notice = "this session lives in a desktop app; open it on the Mac"
             else:
-                subprocess.run(plan["go"], check=False)
-                notice = f"opened in {plan['where']}"
+                notice = carry(plan, current)
 
         # Unfolding keeps the cursor on the first newly shown row; folding puts it on the "more" line.
         if fold is not None:
