@@ -5,7 +5,7 @@ import argparse, contextlib, curses, json, os, shlex, shutil, signal, subprocess
 from itertools import accumulate
 
 from ds_open import account_app, codex_app, handoff, holders, opener, own_profile, places, tmux_session, transfer, vscode, window
-from ds_sessions import HOME, LOCAL, PROBE, WEEK, age, block, claude_homes, collect, member, names, namer, order, project, ranked, read_json, signed_in
+from ds_sessions import HOME, LOCAL, PROBE, WEEK, age, block, claude_homes, collect, far_hosts, far_poll, member, names, namer, order, project, ranked, read_json, signed_in
 from ds_usage import FRESH, PLAN, claude_usage, codex_usage, keep, lasting, usage
 
 SORTS = ("agent", "newest", "app")
@@ -222,11 +222,18 @@ def tui(screen, agent, mode):
             codex_usage()
             time.sleep(300)
 
+    # Servers are asked once a minute which Codex turns are running there; the list picks it up as it reloads.
+    def far():
+        while True:
+            far_poll(far_hosts(rows))
+            time.sleep(60)
+
     saved = read_json(PROBE / "claude-usage.json")
     PLAN.update(saved if isinstance(saved.get("windows"), list) else {})
     keep()
     threading.Thread(target=watch, daemon=True).start()
     rows, hues, used, signed, loaded = load()
+    threading.Thread(target=far, daemon=True).start()
     tab = via = chosen = None
     detail, typing, find, offset, last, opened, pointer, gauge = False, False, "", 0, 0, set(), True, True
     notice, armed, menu, pending = "", None, None, None
@@ -892,7 +899,9 @@ def main():
         finally:
             print("\033[?1002l", end="", flush=True)
 
-    rows = [r for r in collect() if not args.agent or r["agent"].lower() == args.agent]
+    # Plain output asks the servers first when their last answer is old, then reads the list again.
+    rows = collect()
+    rows = [r for r in (collect() if far_poll(far_hosts(rows)) else rows) if not args.agent or r["agent"].lower() == args.agent]
 
     if args.json:
         print(json.dumps(order(rows, args.sort or "newest"), ensure_ascii=False, indent=2))

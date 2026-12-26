@@ -1,6 +1,6 @@
 """ds: Codex and Claude Code sessions, read from the apps' own local metadata."""
 
-import contextlib, json, os, re, socket, sqlite3, time
+import contextlib, json, os, re, socket, sqlite3, subprocess, time
 from pathlib import Path
 
 HOME = Path.home()
@@ -11,6 +11,21 @@ CLAUDE_VIA = {"claude-desktop": "App", "claude-vscode": "VS Code", "cli": "CLI"}
 # The Claude usage check runs from its own folder, so its short-lived process can be told apart.
 PROBE = HOME / ".cache/ds"
 DAY, WEEK = 86400, 604800
+
+# Run on a server: the Codex turns in progress there, from the turn history of every Codex home of
+# the signed-in user. No app keeps that on this machine. It only reads.
+ASK = '''import glob, json, os, sqlite3, time
+busy = set()
+for home in [os.path.expanduser("~/.codex")] + glob.glob(os.path.expanduser("~/.codex-profiles/*/codex")):
+    try:
+        con = sqlite3.connect("file:" + home + "/thread_history_1.sqlite?mode=ro", uri=True, timeout=3)
+        busy.update(row[0] for row in con.execute("""SELECT thread_id FROM thread_turns t
+            WHERE status = 'inProgress' AND started_at > ? AND rollout_ordinal =
+                  (SELECT MAX(rollout_ordinal) FROM thread_turns WHERE thread_id = t.thread_id)""", (time.time() - 21600,)))
+    except sqlite3.Error:
+        pass
+print(json.dumps(sorted(busy)))
+'''
 
 
 def loads(text):
@@ -151,6 +166,10 @@ def codex(name):
 
     rows = {tid: row for tid, row in rows.items() if tid not in hidden}
 
+    # Turns in progress on servers, as far_poll last heard from them (three minutes at most).
+    busy |= {tid for heard in read_json(PROBE / "remote.json").values() if isinstance(heard, dict)
+             and time.time() - heard.get("at", 0) < 180 for tid in heard.get("busy", [])}
+
     for tid, row in rows.items():
         hit = touched.get(tid, {})
 
@@ -252,6 +271,44 @@ def collect():
         row["title"] = " ".join(str(row["title"]).split()) or "Untitled"
 
     return rows
+
+
+# The servers worth asking: reached over SSH, with a Codex thread touched this week.
+def far_hosts(rows):
+
+    return sorted({row["host"] for row in rows if row["agent"] == "Codex" and str(row.get("link")).startswith("remote-ssh")
+                   and time.time() - row["updated"] < WEEK and re.fullmatch(r"\w[\w.-]*", row["host"])})
+
+
+# Ask each server in turn which turns are running, over one shared SSH connection per server (kept
+# ten minutes, so asking again is not a new sign-in). A server that does not answer is left alone
+# for ten minutes. The answers go to a file; true when a server was asked.
+def far_poll(hosts):
+
+    heard, asked = read_json(PROBE / "remote.json"), False
+    (PROBE / "ssh").mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    for host in hosts:
+        last = heard.get(host) or {}
+
+        if time.time() - last.get("at", 0) < (50 if last.get("ok") else 600):
+            continue
+
+        busy = None
+
+        with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+            done = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "-o", "ControlMaster=auto",
+                                   "-o", f"ControlPath={PROBE}/ssh/%C", "-o", "ControlPersist=600", host, "python3", "-"],
+                                  input=ASK, capture_output=True, text=True, timeout=20)
+
+            busy = json.loads((done.stdout.strip().splitlines() or ["null"])[-1]) if done.returncode == 0 else None
+
+        heard[host], asked = dict(at=time.time(), ok=isinstance(busy, list), busy=busy if isinstance(busy, list) else []), True
+
+    if asked:
+        (PROBE / "remote.json").write_text(json.dumps(heard))
+
+    return asked
 
 
 # The account that used a session last.
