@@ -154,8 +154,9 @@ def codex(name):
     for tid, row in rows.items():
         hit = touched.get(tid, {})
 
-        # Driven from the desktop app around its last update: show App, wherever it was started.
-        app = row["updated"] and max(hit.values(), default=0) / 1000 >= row["updated"] - 10800
+        # Typed into from the desktop app at some point: show App, wherever it was started. (The time
+        # of that input says little: a long turn or a reopened thread is updated hours after it.)
+        app = max(hit.values(), default=0) > 1
 
         row.update(accounts=[name(a) for a in sorted(hit, key=lambda a: -hit[a])], made=row["via"],
                    via="App" if app else row["via"], host=row["hosts"][0], state="busy" if tid in busy else "")
