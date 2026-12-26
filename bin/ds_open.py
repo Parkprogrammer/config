@@ -169,10 +169,12 @@ def account_app(kind, label, name):
 
 # The profile that opens a Codex thread as one account, the thread's newest copy put there first
 # (the old one goes to ~/.cache/ds/backup). None: nobody is signed in as it. A string: why not.
-def seat(row, label, name):
+# With "only", that profile or none: VS Code reads the default one and no other.
+def seat(row, label, name, only=None):
 
     newest = max(row.get("homes") or [("", "", "", 0)], key=lambda one: one[3])
     homes = sorted(holders(label, name), key=lambda root: (not app_for(root), str(root) != newest[1]))
+    homes = [root for root in homes if root == only] if only else homes
 
     if not homes or not row.get("homes"):
         return homes[0] if homes else None
@@ -224,14 +226,38 @@ def reach(root, row):
     return "" if row["link"] in known else f" (no connection to {row['host']} there yet)"
 
 
-# Hand a Codex thread to another account: open it in a profile signed in as that account.
-# None means nobody is signed in as that account yet.
-def transfer(row, label, name):
+# Where a session can open as one account. Its own account: anywhere but where it is now. A Codex
+# thread on this machine goes with another Codex account to that account's app or CLI, and to
+# VS Code for the account VS Code runs as. Anything else starts as a new CLI session from a note.
+def places(row, kind, label, name):
 
-    home = seat(row, label, name)
+    if kind == row["agent"] and label == member(row):
+        return [way for way in ("App", "CLI", "VS Code") if way != row["via"] and (way != "App" or kind == "Codex" or row.get("app"))]
+
+    if kind == row["agent"] == "Codex":
+        desk = signed_in(HOME / ".codex")
+
+        return ["App"] + ["CLI", *["VS Code"] * bool(desk and name(desk) == label)] * (row["host"] == LOCAL)
+
+    return ["CLI"]
+
+
+# Hand a Codex thread to another account: open it in a profile signed in as that account, in that
+# account's app, its CLI or VS Code. None means nobody is signed in as that account yet.
+def transfer(row, label, name, way="App"):
+
+    home = seat(row, label, name, HOME / ".codex" if way == "VS Code" else None)
 
     if home is None or isinstance(home, str):
         return home
+
+    if way == "VS Code":
+        return vscode(dict(row, profiles=["default"]))
+
+    if way == "CLI":
+        here = row["cwd"] if row["cwd"] and os.path.isdir(row["cwd"]) else None
+
+        return dict(argv=[codex_bin(), "resume", row["id"]], cwd=here, env={"CODEX_HOME": str(home)}, warn="") if codex_bin() else "codex CLI not found"
 
     return dict(go=codex_app(home, link(row)), where=f"the Codex app as {label}" + reach(home, row), warn="")
 
@@ -290,10 +316,12 @@ def vscode(row):
 
 
 # Inside tmux a CLI gets a tmux session of its own: the client moves to it and comes back here
-# when the CLI ends. With no plan it only goes to that session if it is already open.
+# when the CLI ends. With no plan it only goes to that session if it is already open. A tag
+# (another account or agent) names a session apart from the one the row itself opens in.
 def tmux_session(row, plan=None):
 
     name = "ds-" + (re.sub(r"[^\w-]+", "-", row["title"]).strip("-")[:20] or "session") + "-" + row["id"][:4]
+    name += "-" + re.sub(r"[^\w-]+", "-", row["tag"]).strip("-").lower() if row.get("tag") else ""
 
     if subprocess.run(["tmux", "has-session", "-t", "=" + name], capture_output=True).returncode:
         if not plan:
