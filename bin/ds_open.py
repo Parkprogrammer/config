@@ -4,7 +4,7 @@ import contextlib, json, os, re, shlex, shutil, subprocess, sys, time
 from pathlib import Path
 from urllib.parse import quote
 
-from ds_sessions import DAY, HOME, LOCAL, PROBE, UUID, claude_homes, loads, member, namer, profiles, query, read_json, signed_in
+from ds_sessions import DAY, HOME, LOCAL, PROBE, UUID, alias, claude_homes, loads, member, namer, profiles, query, read_json, signed_in
 
 # Codex ships its CLI inside the desktop app when it is not on PATH.
 CODEX_APPS = ("/Applications/ChatGPT.app", "/Applications/Codex.app")
@@ -38,6 +38,10 @@ def opener(row):
             home = Path(newest or dict(profiles()).get((row["profiles"] or ["default"])[0], HOME / ".codex"))
             who = namer()(signed_in(home)) if signed_in(home) else "nobody"
             nag = f"nobody is signed in as {want}; this opens it as {who}" if want != "-" else ""
+
+        # On a server the account's own alias, when it has one there, is the way in.
+        row = dict(row, host=door(row, want, namer()) or row["host"]) if row["host"] != LOCAL else row
+        nag = nag or behind(row, want)
 
         if row["via"] in ("App", "-"):
             go = codex_app(home, link(row))
@@ -209,35 +213,70 @@ def seat(row, label, name, only=None):
     return target
 
 
+# The app's name for where a thread lives: none on this machine, else the kind of connection and the host (an SSH alias).
+def spot(row): return (row["link"].split(":")[0] + ":" + row["host"] if row["link"].startswith("remote-ssh") else row["link"]) if row.get("link") else ""
+
+
 # A thread's link for the Codex app; one on a server names that server, as the app knows it.
-def link(row): return f"codex://threads/{row['id']}" + (f"?hostId={quote(row['link'], safe='')}" if row.get("link") else "")
+def link(row): return f"codex://threads/{row['id']}" + (f"?hostId={quote(spot(row), safe='')}" if spot(row) else "")
 
 
 # Each profile's app keeps its own list of servers: say so when this one has not got the thread's.
 def reach(root, row):
 
-    if not row.get("link"):
+    if not spot(row):
         return ""
 
     found = query(Path(root) / ".codex-global-state.sqlite", "SELECT value FROM settings WHERE key = 'codex-managed-remote-connections'")
     known = loads(found[0][0]) if found else []
     known = {one.get("hostId") for one in known if isinstance(one, dict)} if isinstance(known, list) else set()
 
-    return "" if row["link"] in known else f" (no connection to {row['host']} there yet)"
+    return "" if spot(row) in known else f" (no connection to {row['host']} there yet)"
+
+
+# What a server last said about its Codex (see ASK in ds_sessions.py).
+def heard(server): return read_json(PROBE / "remote.json").get(server) or {}
+
+
+# The SSH alias a server thread opens through as one account: the server's own for the default
+# Codex folder there, "<server>-<name>" for another (see README). None: that account has no way in.
+def door(row, label, name):
+
+    for folder, account in (heard(row["host"]).get("homes") or {}).items():
+        host = f"{row['host']}-{folder}" if folder else row["host"]
+
+        if name(account) == label and alias(host) == (row["host"], folder):
+            return host
+
+    return None
+
+
+# Codex on a server goes on from what it has in memory: say so when the account's Codex there holds
+# the thread and another one has written to it since. The row's host is the alias it opens through.
+def behind(row, label):
+
+    server, folder = alias(row["host"])
+
+    return (f"Codex of {label} on {server} still has this thread in memory from before; it will not see what was added since"
+            if row["id"] in (heard(server).get("stale") or {}).get(folder, []) else "")
 
 
 # Where a session can open as one account. Its own account: anywhere but where it is now. A Codex
-# thread on this machine goes with another Codex account to that account's app or CLI, and to
-# VS Code for the account VS Code runs as. Anything else starts as a new CLI session from a note.
+# thread goes with another Codex account to that account's app or CLI (on a server: when the
+# account is signed in there), and on this machine to VS Code for the account VS Code runs as.
+# Anything else starts as a new CLI session from a note.
 def places(row, kind, label, name):
 
     if kind == row["agent"] and label == member(row):
         return [way for way in ("App", "CLI", "VS Code") if way != row["via"] and (way != "App" or kind == "Codex" or row.get("app"))]
 
+    if kind == row["agent"] == "Codex" and row["host"] != LOCAL:
+        return ["App", "CLI"] if door(row, label, name) else ["App"]
+
     if kind == row["agent"] == "Codex":
         desk = signed_in(HOME / ".codex")
 
-        return ["App"] + ["CLI", *["VS Code"] * bool(desk and name(desk) == label)] * (row["host"] == LOCAL)
+        return ["App", "CLI", *["VS Code"] * bool(desk and name(desk) == label)]
 
     return ["CLI"]
 
@@ -245,6 +284,9 @@ def places(row, kind, label, name):
 # Hand a Codex thread to another account: open it in a profile signed in as that account, in that
 # account's app, its CLI or VS Code. None means nobody is signed in as that account yet.
 def transfer(row, label, name, way="App"):
+
+    if row["host"] != LOCAL:
+        return far_transfer(row, label, name, way)
 
     home = seat(row, label, name, HOME / ".codex" if way == "VS Code" else None)
 
@@ -260,6 +302,32 @@ def transfer(row, label, name, way="App"):
         return dict(argv=[codex_bin(), "resume", row["id"]], cwd=here, env={"CODEX_HOME": str(home)}, warn="") if codex_bin() else "codex CLI not found"
 
     return dict(go=codex_app(home, link(row)), where=f"the Codex app as {label}" + reach(home, row), warn="")
+
+
+# A thread on a server stays there: another account takes it through its own SSH alias, as the
+# Codex folder of that account on the server, which shares the session logs of the others.
+def far_transfer(row, label, name, way):
+
+    host = door(row, label, name)
+
+    if not host:
+        return f"{label} is not signed in on {row['host']}" if heard(row["host"]).get("homes") else f"no word yet from {row['host']} on who is signed in there"
+
+    if row["state"] == "busy":
+        return "a turn is still running; another account can take it when it finishes"
+
+    row = dict(row, host=host)
+
+    if way == "CLI":
+        go = f"cd {shlex.quote(row['cwd'])} && " if row["cwd"] else ""
+
+        return dict(argv=["ssh", "-t", host, f'{go}exec "$SHELL" -lic {shlex.quote(shlex.join(["codex", "resume", row["id"]]))}'],
+                    cwd=None, env={}, warn=behind(row, label))
+
+    # The app is the one signed in as that account on this machine; none yet means a sign-in window first.
+    home = next(iter(holders(label, name)), None)
+
+    return home and dict(go=codex_app(home, link(row)), where=f"the Codex app as {label}" + reach(home, row), warn=behind(row, label))
 
 
 # Hand a session to the other agent, or to another account, as a new session: ds_handoff.py

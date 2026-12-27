@@ -1,6 +1,6 @@
 """ds: Codex and Claude Code sessions, read from the apps' own local metadata."""
 
-import contextlib, json, os, re, socket, sqlite3, subprocess, time
+import contextlib, functools, json, os, re, socket, sqlite3, subprocess, time
 from pathlib import Path
 
 HOME = Path.home()
@@ -12,19 +12,52 @@ CLAUDE_VIA = {"claude-desktop": "App", "claude-vscode": "VS Code", "cli": "CLI"}
 PROBE = HOME / ".cache/ds"
 DAY, WEEK = 86400, 604800
 
-# Run on a server: the Codex turns in progress there, from the turn history of every Codex home of
-# the signed-in user. No app keeps that on this machine. It only reads.
-ASK = '''import glob, json, os, sqlite3, time
-busy = set()
-for home in [os.path.expanduser("~/.codex")] + glob.glob(os.path.expanduser("~/.codex-profiles/*/codex")):
+# Run on a server, as the signed-in user; it only reads. Says, for every Codex folder there (the
+# default one is ""): the account it is signed in as, the turns in progress, and the threads its
+# server process has in memory in an older state (it holds the session log open for writing, and
+# the log has grown past where it wrote last: another folder's Codex has gone on with the thread).
+ASK = '''import glob, json, os, re, sqlite3, time
+root = os.path.expanduser("~")
+folder = lambda home: "" if home == root + "/.codex" else home.split("/")[-2]
+said = dict(busy=set(), homes={}, stale={})
+
+for home in [root + "/.codex"] + glob.glob(root + "/.codex-profiles/*/codex"):
+    try:
+        said["homes"][folder(home)] = json.load(open(home + "/auth.json"))["tokens"]["account_id"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+
     try:
         con = sqlite3.connect("file:" + home + "/thread_history_1.sqlite?mode=ro", uri=True, timeout=3)
-        busy.update(row[0] for row in con.execute("""SELECT thread_id FROM thread_turns t
+        said["busy"].update(row[0] for row in con.execute("""SELECT thread_id FROM thread_turns t
             WHERE status = 'inProgress' AND started_at > ? AND rollout_ordinal =
                   (SELECT MAX(rollout_ordinal) FROM thread_turns WHERE thread_id = t.thread_id)""", (time.time() - 21600,)))
     except sqlite3.Error:
         pass
-print(json.dumps(sorted(busy)))
+
+for pid in filter(str.isdigit, os.listdir("/proc")):
+    try:
+        if os.stat("/proc/" + pid).st_uid != os.getuid() or b"app-server" not in open("/proc/%s/cmdline" % pid, "rb").read():
+            continue
+
+        env = open("/proc/%s/environ" % pid, "rb").read().decode("utf-8", "replace").split("\\0")
+        home = next((item[11:] for item in env if item.startswith("CODEX_HOME=")), root + "/.codex")
+
+        files = os.listdir("/proc/%s/fd" % pid)
+    except OSError:
+        continue
+
+    for fd in files:
+        try:
+            hit = re.search(r"rollout-.*-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\\.jsonl$", os.readlink("/proc/%s/fd/%s" % (pid, fd)))
+            flags, at = re.findall(r"(?:flags|pos):\\s*(\\d+)", open("/proc/%s/fdinfo/%s" % (pid, fd)).read()) if hit else ("0", "0")
+
+            if int(flags, 8) & 3 and int(at) < os.stat("/proc/%s/fd/%s" % (pid, fd)).st_size:
+                said["stale"].setdefault(folder(home), set()).add(hit.group(1))
+        except (OSError, ValueError, AttributeError):
+            pass
+
+print(json.dumps(dict(busy=sorted(said["busy"]), homes=said["homes"], stale={name: sorted(ids) for name, ids in said["stale"].items()})))
 '''
 
 
@@ -108,6 +141,23 @@ def profiles(): return [("default", HOME / ".codex")] + [(p.parent.name, p) for 
 def signed_in(root): return (read_json(root / "auth.json").get("tokens") or {}).get("account_id")
 
 
+# An SSH alias may stand for one account on a server: "<server>-<name>" that sends LC_CODEX_ACCOUNT=<name>,
+# which the server turns into that account's Codex folder (see README). Gives the server's own
+# alias and that folder name; any other alias stands for itself.
+@functools.lru_cache(maxsize=None)
+def alias(host):
+
+    said = ""
+
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        said = subprocess.run(["ssh", "-G", host], capture_output=True, text=True, timeout=5).stdout if re.fullmatch(r"\w[\w.-]*", host) else ""
+
+    name = re.search(r"(?im)^setenv\s.*\bLC_CODEX_ACCOUNT=([a-z0-9-]+)", said)
+    name = name.group(1) if name else ""
+
+    return (host[:-len(name) - 1], name) if name and host.endswith("-" + name) and len(host) > len(name) + 1 else (host, "")
+
+
 # One row per Codex thread, merged across profiles and SSH aliases of the same host.
 def codex(name):
 
@@ -142,11 +192,13 @@ def codex(name):
             row = rows.setdefault(tid, dict(id=tid, agent="Codex", via="-", hosts=[], profiles=[], homes=[],
                                             updated=0, title="Untitled", cwd=None, state="", pid=None, named=(-1, 0)))
 
-            machine = LOCAL if host == "local" else host.split(":", 1)[-1]
+            # The aliases of a server's accounts count as that server.
+            sort, _, machine = host.partition(":")
+            machine = LOCAL if host == "local" else alias(machine)[0] if sort.startswith("remote-ssh") else machine
 
             if machine not in row["hosts"]:
                 row["hosts"].append(machine)
-                row.setdefault("link", "" if host == "local" else host)
+                row.setdefault("link", "" if host == "local" else f"{sort}:{machine}")
 
             if profile not in row["profiles"]:
                 row["profiles"].append(profile)
@@ -280,9 +332,9 @@ def far_hosts(rows):
                    and time.time() - row["updated"] < WEEK and re.fullmatch(r"\w[\w.-]*", row["host"])})
 
 
-# Ask each server in turn which turns are running, over one shared SSH connection per server (kept
-# ten minutes, so asking again is not a new sign-in). A server that does not answer is left alone
-# for ten minutes. The answers go to a file; true when a server was asked.
+# Ask each server in turn what its Codex is doing (see ASK), over one shared SSH connection per
+# server (kept ten minutes, so asking again is not a new sign-in). A server that does not answer is
+# left alone for ten minutes. The answers go to a file; true when a server was asked.
 def far_poll(hosts):
 
     heard, asked = read_json(PROBE / "remote.json"), False
@@ -294,16 +346,18 @@ def far_poll(hosts):
         if time.time() - last.get("at", 0) < (50 if last.get("ok") else 600):
             continue
 
-        busy = None
+        said = None
 
         with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
             done = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "-o", "ControlMaster=auto",
                                    "-o", f"ControlPath={PROBE}/ssh/%C", "-o", "ControlPersist=600", host, "python3", "-"],
                                   input=ASK, capture_output=True, text=True, timeout=20)
 
-            busy = json.loads((done.stdout.strip().splitlines() or ["null"])[-1]) if done.returncode == 0 else None
+            said = json.loads((done.stdout.strip().splitlines() or ["null"])[-1]) if done.returncode == 0 else None
 
-        heard[host], asked = dict(at=time.time(), ok=isinstance(busy, list), busy=busy if isinstance(busy, list) else []), True
+        said = said if isinstance(said, dict) else {}
+        heard[host], asked = dict(at=time.time(), ok=bool(said), busy=said.get("busy") or [], homes=said.get("homes") or {},
+                                  stale=said.get("stale") or {}), True
 
     if asked:
         (PROBE / "remote.json").write_text(json.dumps(heard))

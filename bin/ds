@@ -4,7 +4,7 @@
 import argparse, contextlib, curses, json, os, shlex, shutil, signal, subprocess, sys, threading, time, unicodedata
 from itertools import accumulate
 
-from ds_open import account_app, codex_app, handoff, holders, opener, own_profile, places, tmux_session, transfer, vscode, window
+from ds_open import account_app, codex_app, door, handoff, holders, opener, own_profile, places, tmux_session, transfer, vscode, window
 from ds_sessions import HOME, LOCAL, PROBE, WEEK, age, block, claude_homes, collect, far_hosts, far_poll, member, names, namer, order, project, ranked, read_json, signed_in
 from ds_usage import FRESH, PLAN, claude_usage, codex_usage, keep, lasting, usage
 
@@ -579,8 +579,12 @@ def tui(screen, agent, mode):
             for place, (kind, mate, _, way) in enumerate(menu["items"], 1):
                 best = max(limits(mate), key=lambda w: w["share"], default=None)
 
-                state = ("now" if (kind, mate) == (menu["row"]["agent"], member(menu["row"])) else "signed in" if mate in signed else
-                         "signed in there" if mate not in known else "opens a sign-in window")
+                # A Codex thread on a server goes to the accounts signed in on that server.
+                there = kind == menu["row"]["agent"] == "Codex" and menu["row"]["host"] != LOCAL
+
+                state = ("now" if (kind, mate) == (menu["row"]["agent"], member(menu["row"])) else
+                         ("signed in there" if door(menu["row"], mate, namer()) else "not signed in there") if there else
+                         "signed in" if mate in signed else "signed in there" if mate not in known else "opens a sign-in window")
 
                 lines += [""] if place > 1 and kind != menu["items"][place - 2][0] else []
                 marks[len(lines)] = place
