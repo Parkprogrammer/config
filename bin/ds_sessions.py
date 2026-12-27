@@ -1,6 +1,6 @@
 """ds: Codex and Claude Code sessions, read from the apps' own local metadata."""
 
-import contextlib, functools, json, os, re, socket, sqlite3, subprocess, time
+import collections, contextlib, functools, json, os, re, socket, sqlite3, subprocess, time
 from pathlib import Path
 
 HOME = Path.home()
@@ -279,10 +279,21 @@ def claude_homes():
     return homes + [(p / "desktop", p / "claude", p / "claude/.claude.json") for p in sorted(HOME.glob(".claude-profiles/*"))]
 
 
+# How many commands each Claude process is running: the shells it started for them, which load its shell snapshot.
+def commands():
+
+    with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+        listed = subprocess.run(["ps", "-axww", "-o", "ppid=,command="], capture_output=True, text=True, timeout=5).stdout
+
+        return collections.Counter(int(line.split(None, 1)[0]) for line in listed.splitlines() if "/shell-snapshots/" in line)
+
+    return {}
+
+
 # Desktop sessions come from the app's metadata; live state, VS Code and CLI from the process registry.
 def claude(name):
 
-    rows, by_cli, seats = {}, {}, {}
+    rows, by_cli, seats, running = {}, {}, {}, commands()
 
     for data, conf, note in claude_homes():
         home = None if conf == HOME / ".claude" else str(conf)
@@ -333,6 +344,10 @@ def claude(name):
 
             row.update(state=meta.get("status") or "idle", pid=meta.get("pid"),
                        updated=max(row["updated"], (meta.get("updatedAt") or 0) / 1000))
+
+            # A turn that is over may have left commands running in the background.
+            if row["state"] == "idle" and running.get(meta.get("pid")):
+                row.update(state="tasks", jobs=running[meta["pid"]])
 
     # An app session opens in the app of the account shown on its row, when that app has its record.
     for row in rows.values():
