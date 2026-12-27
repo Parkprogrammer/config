@@ -71,11 +71,11 @@ for pid in filter(str.isdigit, os.listdir("/proc")):
     for fd in files:
         try:
             hit = re.search(r"rollout-.*-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\\.jsonl$", os.readlink("/proc/%s/fd/%s" % (pid, fd)))
-            flags, at = re.findall(r"(?:flags|pos):\\s*(\\d+)", open("/proc/%s/fdinfo/%s" % (pid, fd)).read()) if hit else ("0", "0")
+            info = dict(re.findall(r"(flags|pos):\\s*(\\d+)", open("/proc/%s/fdinfo/%s" % (pid, fd)).read())) if hit else dict(flags="0", pos="0")
 
-            if int(flags, 8) & 3 and int(at) < os.stat("/proc/%s/fd/%s" % (pid, fd)).st_size:
+            if int(info["flags"], 8) & 3 and int(info["pos"]) < os.stat("/proc/%s/fd/%s" % (pid, fd)).st_size:
                 said["stale"].setdefault(folder(home), set()).add(hit.group(1))
-        except (OSError, ValueError, AttributeError):
+        except (OSError, ValueError, KeyError, AttributeError):
             pass
 
 names = {tid: name for tid, (_, name) in said["names"].items()}
