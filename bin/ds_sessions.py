@@ -13,19 +13,34 @@ PROBE = HOME / ".cache/ds"
 DAY, WEEK = 86400, 604800
 
 # Run on a server, as the signed-in user; it only reads. Says, for every Codex folder there (the
-# default one is ""): the account it is signed in as, the turns in progress, and the threads its
-# server process has in memory in an older state (it holds the session log open for writing, and
-# the log has grown past where it wrote last: another folder's Codex has gone on with the thread).
+# default one is ""): the account it is signed in as, the turns in progress, the names given to
+# threads (each folder keeps its own; the newest wins), and the threads its server process has in
+# memory in an older state (it holds the session log open for writing, and the log has grown past
+# where it wrote last: another folder's Codex has gone on with the thread).
 ASK = '''import glob, json, os, re, sqlite3, time
 root = os.path.expanduser("~")
 folder = lambda home: "" if home == root + "/.codex" else home.split("/")[-2]
-said = dict(busy=set(), homes={}, stale={})
+said = dict(busy=set(), homes={}, stale={}, names={})
 
 for home in [root + "/.codex"] + glob.glob(root + "/.codex-profiles/*/codex"):
     try:
         said["homes"][folder(home)] = json.load(open(home + "/auth.json"))["tokens"]["account_id"]
     except (OSError, ValueError, KeyError, TypeError):
         pass
+
+    try:
+        lines = open(home + "/session_index.jsonl", encoding="utf-8").read().splitlines()
+    except (OSError, ValueError):
+        lines = []
+
+    for line in lines:
+        try:
+            one = json.loads(line)
+
+            if one["thread_name"] and str(one["updated_at"]) >= said["names"].get(one["id"], ("",))[0]:
+                said["names"][one["id"]] = (str(one["updated_at"]), one["thread_name"])
+        except (ValueError, KeyError, TypeError):
+            pass
 
     try:
         con = sqlite3.connect("file:" + home + "/thread_history_1.sqlite?mode=ro", uri=True, timeout=3)
@@ -57,7 +72,8 @@ for pid in filter(str.isdigit, os.listdir("/proc")):
         except (OSError, ValueError, AttributeError):
             pass
 
-print(json.dumps(dict(busy=sorted(said["busy"]), homes=said["homes"], stale={name: sorted(ids) for name, ids in said["stale"].items()})))
+print(json.dumps(dict(busy=sorted(said["busy"]), homes=said["homes"], names={tid: name for tid, (_, name) in said["names"].items()},
+                      stale={name: sorted(ids) for name, ids in said["stale"].items()})))
 '''
 
 
@@ -219,8 +235,12 @@ def codex(name):
     rows = {tid: row for tid, row in rows.items() if tid not in hidden}
 
     # Turns in progress on servers, as far_poll last heard from them (three minutes at most).
-    busy |= {tid for heard in read_json(PROBE / "remote.json").values() if isinstance(heard, dict)
-             and time.time() - heard.get("at", 0) < 180 for tid in heard.get("busy", [])}
+    heard = [one for one in read_json(PROBE / "remote.json").values() if isinstance(one, dict)]
+    busy |= {tid for one in heard if time.time() - one.get("at", 0) < 180 for tid in one.get("busy", [])}
+
+    # A thread on a server is listed by each account's app under what that account's Codex folder
+    # there calls it, a name or just its first words: the name the server knows comes first.
+    named = {tid: title for one in heard for tid, title in (one.get("names") or {}).items() if isinstance(title, str)}
 
     for tid, row in rows.items():
         hit = touched.get(tid, {})
@@ -229,7 +249,7 @@ def codex(name):
         # of that input says little: a long turn or a reopened thread is updated hours after it.)
         app = max(hit.values(), default=0) > 1
 
-        row.update(accounts=[name(a) for a in sorted(hit, key=lambda a: -hit[a])], made=row["via"],
+        row.update(accounts=[name(a) for a in sorted(hit, key=lambda a: -hit[a])], made=row["via"], title=named.get(tid, row["title"]),
                    via="App" if app else row["via"], host=row["hosts"][0], state="busy" if tid in busy else "")
 
     return list(rows.values())
@@ -357,7 +377,7 @@ def far_poll(hosts):
 
         said = said if isinstance(said, dict) else {}
         heard[host], asked = dict(at=time.time(), ok=bool(said), busy=said.get("busy") or [], homes=said.get("homes") or {},
-                                  stale=said.get("stale") or {}), True
+                                  stale=said.get("stale") or {}, names=said.get("names") or {}), True
 
     if asked:
         (PROBE / "remote.json").write_text(json.dumps(heard))
