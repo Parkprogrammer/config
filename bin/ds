@@ -199,8 +199,13 @@ def tui(screen, agent, mode):
 
         return "opened in a new Terminal window"
 
-    # Carry out a plan from the list or the menu; a string says why it cannot be done.
+    # Carry out a plan from the list or the menu; a string says why it cannot be done. A plan may have
+    # a step to take first (a thread's name taken along); that one failing does not stop the rest.
     def carry(plan, row):
+
+        if not isinstance(plan, str) and plan.get("first"):
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(plan["first"]["argv"], input=plan["first"]["input"], capture_output=True, text=True, timeout=15)
 
         if isinstance(plan, str) or "argv" in plan:
             return plan if isinstance(plan, str) else cli(plan, row)

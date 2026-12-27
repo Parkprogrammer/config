@@ -12,15 +12,20 @@ CLAUDE_VIA = {"claude-desktop": "App", "claude-vscode": "VS Code", "cli": "CLI"}
 PROBE = HOME / ".cache/ds"
 DAY, WEEK = 86400, 604800
 
+# One SSH connection per server, shared and kept ten minutes, so asking again is not a new sign-in.
+SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "-o", "ControlMaster=auto", "-o", f"ControlPath={PROBE}/ssh/%C",
+       "-o", "ControlPersist=600"]
+
 # Run on a server, as the signed-in user; it only reads. Says, for every Codex folder there (the
 # default one is ""): the account it is signed in as, the turns in progress, the names given to
-# threads (each folder keeps its own; the newest wins), and the threads its server process has in
-# memory in an older state (it holds the session log open for writing, and the log has grown past
-# where it wrote last: another folder's Codex has gone on with the thread).
+# threads (each folder keeps its own; the newest wins) with the threads a folder has no such name
+# for, and the threads its server process has in memory in an older state (it holds the session
+# log open for writing, and the log has grown past where it wrote last: another folder's Codex
+# has gone on with the thread).
 ASK = '''import glob, json, os, re, sqlite3, time
 root = os.path.expanduser("~")
 folder = lambda home: "" if home == root + "/.codex" else home.split("/")[-2]
-said = dict(busy=set(), homes={}, stale={}, names={})
+said, own = dict(busy=set(), homes={}, stale={}, names={}), {}
 
 for home in [root + "/.codex"] + glob.glob(root + "/.codex-profiles/*/codex"):
     try:
@@ -36,6 +41,7 @@ for home in [root + "/.codex"] + glob.glob(root + "/.codex-profiles/*/codex"):
     for line in lines:
         try:
             one = json.loads(line)
+            own.setdefault(folder(home), {})[one["id"]] = one["thread_name"]
 
             if one["thread_name"] and str(one["updated_at"]) >= said["names"].get(one["id"], ("",))[0]:
                 said["names"][one["id"]] = (str(one["updated_at"]), one["thread_name"])
@@ -72,7 +78,9 @@ for pid in filter(str.isdigit, os.listdir("/proc")):
         except (OSError, ValueError, AttributeError):
             pass
 
-print(json.dumps(dict(busy=sorted(said["busy"]), homes=said["homes"], names={tid: name for tid, (_, name) in said["names"].items()},
+names = {tid: name for tid, (_, name) in said["names"].items()}
+lacks = {name: sorted(tid for tid in names if own.get(name, {}).get(tid) != names[tid]) for name in said["homes"]}
+print(json.dumps(dict(busy=sorted(said["busy"]), homes=said["homes"], names=names, lacks=lacks,
                       stale={name: sorted(ids) for name, ids in said["stale"].items()})))
 '''
 
@@ -352,9 +360,8 @@ def far_hosts(rows):
                    and time.time() - row["updated"] < WEEK and re.fullmatch(r"\w[\w.-]*", row["host"])})
 
 
-# Ask each server in turn what its Codex is doing (see ASK), over one shared SSH connection per
-# server (kept ten minutes, so asking again is not a new sign-in). A server that does not answer is
-# left alone for ten minutes. The answers go to a file; true when a server was asked.
+# Ask each server in turn what its Codex is doing (see ASK). A server that does not answer is left
+# alone for ten minutes. The answers go to a file; true when a server was asked.
 def far_poll(hosts):
 
     heard, asked = read_json(PROBE / "remote.json"), False
@@ -369,15 +376,13 @@ def far_poll(hosts):
         said = None
 
         with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
-            done = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "-o", "ControlMaster=auto",
-                                   "-o", f"ControlPath={PROBE}/ssh/%C", "-o", "ControlPersist=600", host, "python3", "-"],
-                                  input=ASK, capture_output=True, text=True, timeout=20)
+            done = subprocess.run([*SSH, host, "python3", "-"], input=ASK, capture_output=True, text=True, timeout=20)
 
             said = json.loads((done.stdout.strip().splitlines() or ["null"])[-1]) if done.returncode == 0 else None
 
         said = said if isinstance(said, dict) else {}
         heard[host], asked = dict(at=time.time(), ok=bool(said), busy=said.get("busy") or [], homes=said.get("homes") or {},
-                                  stale=said.get("stale") or {}, names=said.get("names") or {}), True
+                                  stale=said.get("stale") or {}, names=said.get("names") or {}, lacks=said.get("lacks") or {}), True
 
     if asked:
         (PROBE / "remote.json").write_text(json.dumps(heard))

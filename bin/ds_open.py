@@ -1,13 +1,70 @@
 """ds: open a session as its account, in that account's app or a new Terminal window."""
 
-import contextlib, json, os, re, shlex, shutil, subprocess, sys, time
+import base64, contextlib, json, os, re, shlex, shutil, subprocess, sys, time
 from pathlib import Path
 from urllib.parse import quote
 
-from ds_sessions import DAY, HOME, LOCAL, PROBE, UUID, alias, claude_homes, loads, member, namer, profiles, query, read_json, signed_in
+from ds_sessions import DAY, HOME, LOCAL, PROBE, SSH, UUID, alias, claude_homes, loads, member, namer, profiles, query, read_json, signed_in
 
 # Codex ships its CLI inside the desktop app when it is not on PATH.
 CODEX_APPS = ("/Applications/ChatGPT.app", "/Applications/Codex.app")
+
+# Run on a server: give a thread its name in one Codex folder there (argv: base64 JSON of folder,
+# thread id, name), by asking that folder's running Codex over its control socket. Only the
+# folder's own list of names changes; the session log is not touched.
+NAME = '''import base64, json, os, socket, struct, sys
+folder, thread, name = json.loads(base64.b64decode(sys.argv[1]))
+home = os.path.expanduser("~/.codex-profiles/" + folder + "/codex" if folder else "~/.codex")
+
+try:
+    known = [json.loads(line) for line in open(home + "/session_index.jsonl", encoding="utf-8") if line.strip()]
+except (OSError, ValueError):
+    known = []
+
+if [one.get("thread_name") for one in known if one.get("id") == thread][-1:] == [name]:
+    sys.exit(0)
+
+link = socket.socket(socket.AF_UNIX)
+link.settimeout(8)
+link.connect(home + "/app-server-control/app-server-control.sock")
+link.sendall(b"GET / HTTP/1.1\\r\\nHost: localhost\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Version: 13\\r\\n"
+             b"Sec-WebSocket-Key: " + base64.b64encode(os.urandom(16)) + b"\\r\\n\\r\\n")
+feed = link.makefile("rb")
+
+while feed.readline().strip():
+    pass
+
+def send(code, body):
+    mask = os.urandom(4)
+    size = bytes([0x80 | len(body)]) if len(body) < 126 else bytes([0xFE]) + struct.pack(">H", len(body))
+    link.sendall(bytes([0x80 | code]) + size + mask + bytes(byte ^ mask[at % 4] for at, byte in enumerate(body)))
+
+def ask(number, method, params):
+    send(1, json.dumps(dict(id=number, method=method, params=params)).encode())
+    whole = b""
+
+    while True:
+        first, second = feed.read(2)
+        size = second & 0x7F
+        size = struct.unpack(">H", feed.read(2))[0] if size == 126 else struct.unpack(">Q", feed.read(8))[0] if size == 127 else size
+        body = feed.read(size)
+
+        if first & 0x0F == 9:
+            send(10, body)
+        elif first & 0x0F == 8:
+            sys.exit(1)
+        elif first & 0x80:
+            said, whole = json.loads(whole + body), b""
+
+            if said.get("id") == number:
+                return said
+        else:
+            whole += body
+
+ask(0, "initialize", dict(clientInfo=dict(name="ds", version="1")))
+send(1, json.dumps(dict(method="initialized")).encode())
+sys.exit("error" in ask(1, "thread/name/set", dict(threadId=thread, name=name)))
+'''
 
 
 # Where a session opens: its own app when it lives there (a link the app understands), else its
@@ -47,7 +104,7 @@ def opener(row):
             go = codex_app(home, link(row))
 
             if go:
-                return dict(go=go, where=f"the Codex app as {who}" + reach(home, row), warn=nag)
+                return dict(go=go, where=f"the Codex app as {who}" + reach(home, row), warn=nag, first=named(row))
 
     # A CLI copy of a session that is running somewhere else would be a second, separate copy.
     warn = (f"still running here (pid {row['pid']}); this starts a second copy" if row.get("pid") else
@@ -63,7 +120,7 @@ def opener(row):
         go = f"cd {shlex.quote(row['cwd'])} && " if row["cwd"] else ""
 
         return dict(argv=["ssh", "-t", row["host"], f'{go}exec "$SHELL" -lic {shlex.quote(shlex.join(argv))}'],
-                    cwd=None, env={}, warn=warn)
+                    cwd=None, env={}, warn=warn, first=named(row) if row["agent"] == "Codex" else None)
 
     if row["agent"] == "Claude":
         argv[0] = shutil.which("claude")
@@ -304,6 +361,20 @@ def transfer(row, label, name, way="App"):
     return dict(go=codex_app(home, link(row)), where=f"the Codex app as {label}" + reach(home, row), warn="")
 
 
+# Each Codex folder on a server keeps its own names, and its app shows a thread it has no name for
+# by its first words. The step that takes a thread's name along to the folder it is about to open
+# in (the row's host is that folder's alias), when the folder has not got it; else None.
+def named(row):
+
+    server, folder = alias(row["host"])
+    title = (heard(server).get("names") or {}).get(row["id"])
+
+    if not title or row["id"] not in (heard(server).get("lacks") or {}).get(folder, []):
+        return None
+
+    return dict(argv=[*SSH, server, "python3", "-", base64.b64encode(json.dumps([folder, row["id"], title]).encode()).decode()], input=NAME)
+
+
 # A thread on a server stays there: another account takes it through its own SSH alias, as the
 # Codex folder of that account on the server, which shares the session logs of the others.
 def far_transfer(row, label, name, way):
@@ -322,12 +393,13 @@ def far_transfer(row, label, name, way):
         go = f"cd {shlex.quote(row['cwd'])} && " if row["cwd"] else ""
 
         return dict(argv=["ssh", "-t", host, f'{go}exec "$SHELL" -lic {shlex.quote(shlex.join(["codex", "resume", row["id"]]))}'],
-                    cwd=None, env={}, warn=behind(row, label))
+                    cwd=None, env={}, warn=behind(row, label), first=named(row))
 
     # The app is the one signed in as that account on this machine; none yet means a sign-in window first.
     home = next(iter(holders(label, name)), None)
 
-    return home and dict(go=codex_app(home, link(row)), where=f"the Codex app as {label}" + reach(home, row), warn=behind(row, label))
+    return home and dict(go=codex_app(home, link(row)), where=f"the Codex app as {label}" + reach(home, row), warn=behind(row, label),
+                         first=named(row))
 
 
 # Hand a session to the other agent, or to another account, as a new session: ds_handoff.py
