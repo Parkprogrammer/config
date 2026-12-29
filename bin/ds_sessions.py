@@ -105,6 +105,16 @@ for pid in filter(str.isdigit, os.listdir("/proc")):
 
             if int(info["flags"], 8) & 3 and int(info["pos"]) < os.stat("/proc/%s/fd/%s" % (pid, fd)).st_size:
                 said["stale"].setdefault(folder(home), set()).add(hit.group(1))
+
+            # Codex's own record of turns falls behind on a long thread: the log written within half
+            # an hour whose last turn has begun and not ended is a turn in progress too.
+            if int(info["flags"], 8) & 3 and time.time() - os.stat("/proc/%s/fd/%s" % (pid, fd)).st_mtime < 1800:
+                with open("/proc/%s/fd/%s" % (pid, fd), "rb") as log:
+                    log.seek(max(0, os.stat("/proc/%s/fd/%s" % (pid, fd)).st_size - 4000000))
+                    marks = [line[:600] for line in log.read().split(b"\\n") if b"task_started" in line[:600] or b"task_complete" in line[:600] or b"turn_aborted" in line[:600]]
+
+                if marks and b"task_started" in marks[-1]:
+                    said["busy"].add(hit.group(1))
         except (OSError, ValueError, KeyError, AttributeError):
             pass
 
@@ -304,10 +314,9 @@ def codex(name):
         used = [name(a) for a in sorted(hit, key=lambda a: -hit[a])]
         open_in = held.get(tid, []) if row["hosts"][0] != LOCAL else []
 
-        # Two accounts' Codex with one thread open at once would both write it.
         row.update(accounts=open_in + [one for one in used if one not in open_in], held=open_in, made=row["via"],
                    title=named.get(tid, row["title"]), via="App" if app else row["via"], host=row["hosts"][0],
-                   state="clash" if len(open_in) > 1 else "busy" if tid in busy else "")
+                   state="busy" if tid in busy else "")
 
     return list(rows.values())
 
@@ -457,6 +466,10 @@ def far_poll(hosts):
 
 # The account that used a session last.
 def member(row): return row["accounts"][0] if row["accounts"] else "-"
+
+
+# Open in the Codex of two accounts at once on its server: both would write it.
+def clash(row): return len(row.get("held") or []) > 1
 
 
 # Accounts of one agent share its sessions, so blocks go by agent; VS Code keeps its own list.

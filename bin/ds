@@ -5,7 +5,7 @@ import argparse, contextlib, curses, json, os, shlex, shutil, signal, subprocess
 from itertools import accumulate
 
 from ds_open import account_app, codex_app, door, handoff, holders, opener, own_profile, places, tmux_session, transfer, vscode, window
-from ds_sessions import HOME, LOCAL, PROBE, WEEK, age, block, claude_homes, collect, far_hosts, far_poll, member, names, namer, order, project, ranked, read_json, signed_in
+from ds_sessions import HOME, LOCAL, PROBE, WEEK, age, block, clash, claude_homes, collect, far_hosts, far_poll, member, names, namer, order, project, ranked, read_json, signed_in
 from ds_usage import FRESH, PLAN, claude_usage, codex_usage, keep, lasting, usage
 
 SORTS = ("agent", "newest", "app")
@@ -63,7 +63,7 @@ def sizes(rows):
     return (("AGE", 6), ("AGENT", 8), ("VIA", 9), ("ACCOUNT", owner), ("HOST", host), ("STATE", 6))
 
 
-def cells(row, now): return age(row["updated"], now), row["agent"], row["via"], member(row), row["host"], row["state"]
+def cells(row, now): return age(row["updated"], now), row["agent"], row["via"], member(row), row["host"], row["state"] + "!" * clash(row)
 
 
 def details(row, now):
@@ -507,7 +507,8 @@ def tui(screen, agent, mode):
             row = item[2]
             far, name, stale = row["host"] != LOCAL, project(row), now - row["updated"] > WEEK
             hint = {"VS Code": "vscode", "CLI": "cli"}.get(row["via"], "faint")
-            sign = {"busy": ("●", "busy"), "tasks": ("◐", "busy"), "clash": ("!", "hot"), "": ("", None)}.get(row["state"], ("○", "dim"))
+            sign = {"busy": ("●", "busy"), "tasks": ("◐", "busy"), "": ("", None)}.get(row["state"], ("○", "dim"))
+            sign = (sign[0] + "!", "hot") if clash(row) else sign
 
             def task(y, x, extra=0):
 
