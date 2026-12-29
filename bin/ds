@@ -78,7 +78,9 @@ def details(row, now):
               ("ACCOUNT", member(row) + (f"  (also {others})" if others else "")),
               ("HOST", row["host"] + (f"  (alias {alias})" if alias else "")),
               ("STATE", (row["state"] or "-") + (f" ({row['jobs']} in the background)" if row.get("jobs") else "")
-                        + (f"  pid {row['pid']}" if row["pid"] else "")),
+                        + (f"  pid {row['pid']}" if row["pid"] else "")
+                        + (f"  (open in the Codex of {' and '.join(row['held'])} on {row['host']}"
+                           + (" at once: both would write it)" if len(row["held"]) > 1 else ")") if row.get("held") else "")),
               ("UPDATED", f"{stamp}  ({age(row['updated'], now)})"), ("PATH", row["cwd"] or "-")]
 
     copies = sorted(row.get("homes") or [], key=lambda one: -one[3])
@@ -505,7 +507,7 @@ def tui(screen, agent, mode):
             row = item[2]
             far, name, stale = row["host"] != LOCAL, project(row), now - row["updated"] > WEEK
             hint = {"VS Code": "vscode", "CLI": "cli"}.get(row["via"], "faint")
-            sign = {"busy": ("●", "busy"), "tasks": ("◐", "busy"), "": ("", None)}.get(row["state"], ("○", "dim"))
+            sign = {"busy": ("●", "busy"), "tasks": ("◐", "busy"), "clash": ("!", "hot"), "": ("", None)}.get(row["state"], ("○", "dim"))
 
             def task(y, x, extra=0):
 

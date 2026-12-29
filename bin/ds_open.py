@@ -318,6 +318,23 @@ def behind(row, label):
             if row["id"] in (heard(server).get("stale") or {}).get(folder, []) else "")
 
 
+# Codex lets one process write a thread, so another account's Codex that has a server thread open
+# keeps a new one out: it has to be closed there first. Gives (why not, warning). A folder that
+# keeps its locks apart (see ASK) is not kept out, and both would write the thread.
+def taken(row, label):
+
+    server, folder = alias(row["host"])
+    others = " and ".join(one for one in row.get("held") or [] if one != label)
+
+    if not others or label in (row.get("held") or []):
+        return "", ""
+
+    if folder in (heard(server).get("loose") or []):
+        return "", f"the Codex of {others} on {server} has this thread open too, and nothing keeps {label}'s out: both would write it"
+
+    return f"open in the Codex of {others} on {server}: close it there first (it lets go about a minute later)", ""
+
+
 # Where a session can open as one account. Its own account: anywhere but where it is now. A Codex
 # thread goes with another Codex account to that account's app or CLI (on a server: when the
 # account is signed in there), and on this machine to VS Code for the account VS Code runs as.
@@ -388,17 +405,21 @@ def far_transfer(row, label, name, way):
         return "a turn is still running; another account can take it when it finishes"
 
     row = dict(row, host=host)
+    block, warn = taken(row, label)
+
+    if block:
+        return block
 
     if way == "CLI":
         go = f"cd {shlex.quote(row['cwd'])} && " if row["cwd"] else ""
 
         return dict(argv=["ssh", "-t", host, f'{go}exec "$SHELL" -lic {shlex.quote(shlex.join(["codex", "resume", row["id"]]))}'],
-                    cwd=None, env={}, warn=behind(row, label), first=named(row))
+                    cwd=None, env={}, warn=warn or behind(row, label), first=named(row))
 
     # The app is the one signed in as that account on this machine; none yet means a sign-in window first.
     home = next(iter(holders(label, name)), None)
 
-    return home and dict(go=codex_app(home, link(row)), where=f"the Codex app as {label}" + reach(home, row), warn=behind(row, label),
+    return home and dict(go=codex_app(home, link(row)), where=f"the Codex app as {label}" + reach(home, row), warn=warn or behind(row, label),
                          first=named(row))
 
 

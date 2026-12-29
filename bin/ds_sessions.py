@@ -19,13 +19,15 @@ SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "-o", "ControlMas
 # Run on a server, as the signed-in user; it only reads. Says, for every Codex folder there (the
 # default one is ""): the account it is signed in as, the turns in progress, the names given to
 # threads (each folder keeps its own; the newest wins) with the threads a folder has no such name
-# for, and the threads its server process has in memory in an older state (it holds the session
+# for, the threads its server process has in memory in an older state (it holds the session
 # log open for writing, and the log has grown past where it wrote last: another folder's Codex
-# has gone on with the thread).
+# has gone on with the thread), the threads its Codex has open (Codex locks a thread for the one
+# process that writes it), and the folders that share session logs but keep those locks apart,
+# where a second Codex is not kept out.
 ASK = '''import glob, json, os, re, sqlite3, time
 root = os.path.expanduser("~")
 folder = lambda home: "" if home == root + "/.codex" else home.split("/")[-2]
-said, own = dict(busy=set(), homes={}, stale={}, names={}), {}
+said, own, locks = dict(busy=set(), homes={}, stale={}, names={}, holds={}, loose=set()), {}, {}
 
 for home in [root + "/.codex"] + glob.glob(root + "/.codex-profiles/*/codex"):
     try:
@@ -56,6 +58,34 @@ for home in [root + "/.codex"] + glob.glob(root + "/.codex-profiles/*/codex"):
     except sqlite3.Error:
         pass
 
+    # This folder's lock files, by what the kernel calls them.
+    try:
+        for name in os.listdir(home + "/thread-writer-locks"):
+            mark = os.stat(home + "/thread-writer-locks/" + name)
+            locks[os.major(mark.st_dev), os.minor(mark.st_dev), mark.st_ino] = name[:36]
+    except OSError:
+        pass
+
+    # Session logs shared with the default folder, locks not: a second Codex is not kept out here.
+    same = lambda part: os.path.realpath(home + part) == os.path.realpath(root + "/.codex" + part)
+
+    if folder(home) and same("/sessions") and not same("/thread-writer-locks"):
+        said["loose"].add(folder(home))
+
+# Who holds each lock: a Codex process, and through its folder an account.
+for line in open("/proc/locks"):
+    try:
+        pid, (major, minor, node) = line.split()[4], line.split()[5].split(":")
+        name = locks[int(major, 16), int(minor, 16), int(node)]
+
+        env = open("/proc/%s/environ" % pid, "rb").read().decode("utf-8", "replace").split("\\0")
+        home = next((item[11:] for item in env if item.startswith("CODEX_HOME=")), root + "/.codex")
+
+        if re.fullmatch("[0-9a-f-]{36}", name):
+            said["holds"].setdefault(folder(home), set()).add(name)
+    except (OSError, ValueError, KeyError, IndexError):
+        pass
+
 for pid in filter(str.isdigit, os.listdir("/proc")):
     try:
         if os.stat("/proc/" + pid).st_uid != os.getuid() or b"app-server" not in open("/proc/%s/cmdline" % pid, "rb").read():
@@ -80,8 +110,9 @@ for pid in filter(str.isdigit, os.listdir("/proc")):
 
 names = {tid: name for tid, (_, name) in said["names"].items()}
 lacks = {name: sorted(tid for tid in names if own.get(name, {}).get(tid) != names[tid]) for name in said["homes"]}
-print(json.dumps(dict(busy=sorted(said["busy"]), homes=said["homes"], names=names, lacks=lacks,
-                      stale={name: sorted(ids) for name, ids in said["stale"].items()})))
+print(json.dumps(dict(busy=sorted(said["busy"]), homes=said["homes"], names=names, lacks=lacks, loose=sorted(said["loose"]),
+                      stale={name: sorted(ids) for name, ids in said["stale"].items()},
+                      holds={name: sorted(ids) for name, ids in said["holds"].items()})))
 '''
 
 
@@ -250,6 +281,19 @@ def codex(name):
     # there calls it, a name or just its first words: the name the server knows comes first.
     named = {tid: title for one in heard for tid, title in (one.get("names") or {}).items() if isinstance(title, str)}
 
+    # The account whose Codex has a server thread open there is the one it runs as, whichever app
+    # it was typed into: that account goes first. A folder with an old state in memory goes last.
+    held = {}
+
+    for one in heard:
+        homes, stale = one.get("homes") or {}, one.get("stale") or {}
+
+        for folder, ids in (one.get("holds") or {}).items() if time.time() - one.get("at", 0) < 600 else []:
+            for tid in ids:
+                held.setdefault(tid, []).append((tid in stale.get(folder, []), name(homes.get(folder) or folder or "default")))
+
+    held = {tid: list(dict.fromkeys(who for _, who in sorted(found))) for tid, found in held.items()}
+
     for tid, row in rows.items():
         hit = touched.get(tid, {})
 
@@ -257,8 +301,13 @@ def codex(name):
         # of that input says little: a long turn or a reopened thread is updated hours after it.)
         app = max(hit.values(), default=0) > 1
 
-        row.update(accounts=[name(a) for a in sorted(hit, key=lambda a: -hit[a])], made=row["via"], title=named.get(tid, row["title"]),
-                   via="App" if app else row["via"], host=row["hosts"][0], state="busy" if tid in busy else "")
+        used = [name(a) for a in sorted(hit, key=lambda a: -hit[a])]
+        open_in = held.get(tid, []) if row["hosts"][0] != LOCAL else []
+
+        # Two accounts' Codex with one thread open at once would both write it.
+        row.update(accounts=open_in + [one for one in used if one not in open_in], held=open_in, made=row["via"],
+                   title=named.get(tid, row["title"]), via="App" if app else row["via"], host=row["hosts"][0],
+                   state="clash" if len(open_in) > 1 else "busy" if tid in busy else "")
 
     return list(rows.values())
 
@@ -397,7 +446,8 @@ def far_poll(hosts):
 
         said = said if isinstance(said, dict) else {}
         heard[host], asked = dict(at=time.time(), ok=bool(said), busy=said.get("busy") or [], homes=said.get("homes") or {},
-                                  stale=said.get("stale") or {}, names=said.get("names") or {}, lacks=said.get("lacks") or {}), True
+                                  stale=said.get("stale") or {}, names=said.get("names") or {}, lacks=said.get("lacks") or {},
+                                  holds=said.get("holds") or {}, loose=said.get("loose") or []), True
 
     if asked:
         (PROBE / "remote.json").write_text(json.dumps(heard))
