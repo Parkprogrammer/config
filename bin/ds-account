@@ -1,0 +1,25 @@
+#!/bin/sh
+# Succeeds when the ssh that asks was started by the Codex app running as the profile named in $1
+# (~/.codex-profiles/<name>), so that app reaches a server as its own account whichever of the
+# server's SSH entries it uses. Used from "Match ... exec" in the SSH config (see README).
+
+# ssh hands its own environment down to this check.
+case "$CODEX_HOME" in */.codex-profiles/"$1"/codex) exit 0 ;; esac
+
+# Else look at what started the ssh. Only an app counts (a shell's command line could merely
+# mention a profile): it carries the profile folder in its environment or its data folder in its arguments.
+pid=$$
+
+for step in 1 2 3 4 5 6; do
+    pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+
+    [ -n "$pid" ] && [ "$pid" -gt 1 ] || exit 1
+
+    case "$(ps -o comm= -p "$pid" 2>/dev/null)" in
+        *.app/Contents/*)
+            ps eww -o command= -p "$pid" 2>/dev/null | tr ' ' '\n' |
+                grep -qE "^(CODEX_HOME|--user-data-dir)=.*/\.codex-profiles/$1/(codex|app-data)$" && exit 0 ;;
+    esac
+done
+
+exit 1
