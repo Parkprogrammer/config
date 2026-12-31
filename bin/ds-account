@@ -1,13 +1,18 @@
 #!/bin/sh
-# Succeeds when the ssh that asks was started by the Codex app running as the profile named in $1
+# Succeeds when the ssh that asks was started by the Codex app of the profile named in $1
 # (~/.codex-profiles/<name>), so that app reaches a server as its own account whichever of the
 # server's SSH entries it uses. Used from "Match ... exec" in the SSH config (see README).
 
 # ssh hands its own environment down to this check.
 case "$CODEX_HOME" in */.codex-profiles/"$1"/codex) exit 0 ;; esac
 
+# The app copy kept for this profile (apps.json): it counts even when it was started without the profile.
+copy=$(awk -v key="/.codex-profiles/$1/codex\"" 'index($0, key) { hit = 1 } hit && /"app"/ { split($0, part, "\""); print part[4]; exit }' \
+    "$HOME/.config/ds/apps.json" 2>/dev/null)
+
 # Else look at what started the ssh. Only an app counts (a shell's command line could merely
-# mention a profile): it carries the profile folder in its environment or its data folder in its arguments.
+# mention a profile): it is that copy, or it carries the profile folder in its environment or
+# its data folder in its arguments.
 pid=$$
 
 for step in 1 2 3 4 5 6; do
@@ -15,7 +20,10 @@ for step in 1 2 3 4 5 6; do
 
     [ -n "$pid" ] && [ "$pid" -gt 1 ] || exit 1
 
-    case "$(ps -o comm= -p "$pid" 2>/dev/null)" in
+    program=$(ps -o comm= -p "$pid" 2>/dev/null)
+
+    case "$program" in
+        "${copy:-/nowhere}"/*) exit 0 ;;
         *.app/Contents/*)
             ps eww -o command= -p "$pid" 2>/dev/null | tr ' ' '\n' |
                 grep -qE "^(CODEX_HOME|--user-data-dir)=.*/\.codex-profiles/$1/(codex|app-data)$" && exit 0 ;;
