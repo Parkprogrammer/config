@@ -22,12 +22,14 @@ SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "-o", "ControlMas
 # for, the threads its server process has in memory in an older state (it holds the session
 # log open for writing, and the log has grown past where it wrote last: another folder's Codex
 # has gone on with the thread), the threads its Codex has open (Codex locks a thread for the one
-# process that writes it), and the folders that share session logs but keep those locks apart,
-# where a second Codex is not kept out.
-ASK = '''import glob, json, os, re, sqlite3, time
+# process that writes it), the folders that share session logs but keep those locks apart, where
+# a second Codex is not kept out, and what uses its Codex: the app connections heard from in
+# five minutes, and the commands running under it.
+ASK = '''import glob, json, os, re, sqlite3, subprocess, time
 root = os.path.expanduser("~")
 folder = lambda home: "" if home == root + "/.codex" else home.split("/")[-2]
-said, own, locks = dict(busy=set(), homes={}, stale={}, names={}, holds={}, loose=set()), {}, {}
+said, own, locks = dict(busy=set(), homes={}, stale={}, names={}, holds={}, loose=set(), live={}, jobs={}), {}, {}
+sockets = subprocess.run(["ss", "-tnio"], capture_output=True, text=True).stdout
 
 for home in [root + "/.codex"] + glob.glob(root + "/.codex-profiles/*/codex"):
     try:
@@ -98,6 +100,15 @@ for pid in filter(str.isdigit, os.listdir("/proc")):
     except OSError:
         continue
 
+    # An app's connection counts while its app is heard from; a Codex's own children are commands it runs.
+    if b"app-server\\0proxy" in open("/proc/%s/cmdline" % pid, "rb").read():
+        peer = ":".join(next((item[15:] for item in env if item.startswith("SSH_CONNECTION=")), "- -").split()[:2])
+        quiet = re.search(re.escape(peer) + r"\\s[^\\n]*\\n[^\\n]*lastrcv:(\\d+)", sockets)
+        said["live"][folder(home)] = said["live"].get(folder(home), 0) + (not quiet or int(quiet.group(1)) < 300000)
+    else:
+        kids = subprocess.run(["pgrep", "-P", pid], capture_output=True, text=True).stdout.split()
+        said["jobs"][folder(home)] = sum("codex-code-mode" not in open("/proc/%s/cmdline" % kid, "rb").read().decode("utf-8", "replace") for kid in kids if os.path.exists("/proc/" + kid))
+
     for fd in files:
         try:
             hit = re.search(r"rollout-.*-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\\.jsonl$", os.readlink("/proc/%s/fd/%s" % (pid, fd)))
@@ -121,6 +132,7 @@ for pid in filter(str.isdigit, os.listdir("/proc")):
 names = {tid: name for tid, (_, name) in said["names"].items()}
 lacks = {name: sorted(tid for tid in names if own.get(name, {}).get(tid) != names[tid]) for name in said["homes"]}
 print(json.dumps(dict(busy=sorted(said["busy"]), homes=said["homes"], names=names, lacks=lacks, loose=sorted(said["loose"]),
+                      live=said["live"], jobs=said["jobs"],
                       stale={name: sorted(ids) for name, ids in said["stale"].items()},
                       holds={name: sorted(ids) for name, ids in said["holds"].items()})))
 '''
@@ -285,7 +297,7 @@ def codex(name):
 
     # Turns in progress on servers, as far_poll last heard from them (three minutes at most).
     heard = [one for one in read_json(PROBE / "remote.json").values() if isinstance(one, dict)]
-    busy |= {tid for one in heard if time.time() - one.get("at", 0) < 180 for tid in one.get("busy", [])}
+    busy |= {tid for one in heard if time.time() - one.get("seen", 0) < 180 for tid in one.get("busy", [])}
 
     # A thread on a server is listed by each account's app under what that account's Codex folder
     # there calls it, a name or just its first words: the name the server knows comes first.
@@ -298,7 +310,7 @@ def codex(name):
     for one in heard:
         homes, stale = one.get("homes") or {}, one.get("stale") or {}
 
-        for folder, ids in (one.get("holds") or {}).items() if time.time() - one.get("at", 0) < 600 else []:
+        for folder, ids in (one.get("holds") or {}).items() if time.time() - one.get("seen", 0) < 600 else []:
             for tid in ids:
                 held.setdefault(tid, []).append((tid in stale.get(folder, []), name(homes.get(folder) or folder or "default")))
 
@@ -433,8 +445,8 @@ def far_hosts(rows):
                    and time.time() - row["updated"] < WEEK and re.fullmatch(r"\w[\w.-]*", row["host"])})
 
 
-# Ask each server in turn what its Codex is doing (see ASK). A server that does not answer is left
-# alone for ten minutes. The answers go to a file; true when a server was asked.
+# Ask each server in turn what its Codex is doing (see ASK). A server that does not answer keeps
+# its last answer and is asked less often. The answers go to a file; true when a server was asked.
 def far_poll(hosts):
 
     heard, asked = read_json(PROBE / "remote.json"), False
@@ -443,7 +455,8 @@ def far_poll(hosts):
     for host in hosts:
         last = heard.get(host) or {}
 
-        if time.time() - last.get("at", 0) < (50 if last.get("ok") else 600):
+        # Asked again in a minute; after no answer in two, or in ten once its last answer is that old.
+        if time.time() - last.get("at", 0) < (50 if last.get("ok") else 120 if time.time() - last.get("seen", 0) < 600 else 600):
             continue
 
         said = None
@@ -453,10 +466,16 @@ def far_poll(hosts):
 
             said = json.loads((done.stdout.strip().splitlines() or ["null"])[-1]) if done.returncode == 0 else None
 
-        said = said if isinstance(said, dict) else {}
-        heard[host], asked = dict(at=time.time(), ok=bool(said), busy=said.get("busy") or [], homes=said.get("homes") or {},
+        # No answer: what the server said last stays (who is signed in there, the names), marked with
+        # when it was said, so that what goes out of date (turns in progress, open threads) is dropped by age.
+        if not isinstance(said, dict) or not said:
+            heard[host], asked = dict(last, at=time.time(), ok=False), True
+            continue
+
+        heard[host], asked = dict(at=time.time(), seen=time.time(), ok=True, busy=said.get("busy") or [], homes=said.get("homes") or {},
                                   stale=said.get("stale") or {}, names=said.get("names") or {}, lacks=said.get("lacks") or {},
-                                  holds=said.get("holds") or {}, loose=said.get("loose") or []), True
+                                  holds=said.get("holds") or {}, loose=said.get("loose") or [], live=said.get("live") or {},
+                                  jobs=said.get("jobs") or {}), True
 
     if asked:
         (PROBE / "remote.json").write_text(json.dumps(heard))
