@@ -216,8 +216,11 @@ def opener(row):
         return "this session has no CLI id to resume"
 
     # Remote: the same command in a login shell on that host, so its PATH and its sign-in apply.
+    # A CLI is another process: Codex keeps it out while an app's Codex there has the thread open.
     if row["host"] != LOCAL:
         go = f"cd {shlex.quote(row['cwd'])} && " if row["cwd"] else ""
+        warn = warn or (f"the Codex of {' and '.join(row['held'])} on {alias(row['host'])[0]} has this thread open: a CLI is kept out until it is closed there"
+                        if row["agent"] == "Codex" and row.get("held") else "")
 
         return dict(argv=["ssh", "-t", row["host"], f'{go}exec "$SHELL" -lic {shlex.quote(shlex.join(argv))}'],
                     cwd=None, env={}, warn=warn, first=named(row) if row["agent"] == "Codex" else None)
@@ -610,6 +613,10 @@ def far_transfer(row, label, name, way):
 
     if way == "CLI":
         go = f"cd {shlex.quote(row['cwd'])} && " if row["cwd"] else ""
+
+        # The account's own app there has it open: its CLI is another process, and Codex keeps that out.
+        warn = warn or (f"the Codex of {label} on {alias(host)[0]} has this thread open in its app: a CLI is kept out until it is closed there"
+                        if label in (row.get("held") or []) else "")
 
         return dict(argv=["ssh", "-t", host, f'{go}exec "$SHELL" -lic {shlex.quote(shlex.join(["codex", "resume", row["id"]]))}'],
                     cwd=None, env={}, warn=warn or behind(row, label), first=[step for step in (free, named(row)) if step])
