@@ -1,10 +1,10 @@
 """ds: open a session as its account, in that account's app or a new Terminal window."""
 
-import base64, contextlib, json, os, re, shlex, shutil, subprocess, sys, time
+import base64, contextlib, json, os, re, shlex, shutil, signal, subprocess, sys, time
 from pathlib import Path
 from urllib.parse import quote
 
-from ds_sessions import DAY, HOME, LOCAL, PROBE, SSH, UUID, alias, claude_homes, loads, member, namer, profiles, query, read_json, signed_in
+from ds_sessions import DAY, HOME, LOCAL, PROBE, SSH, UUID, alias, claude_homes, far_poll, loads, member, namer, profiles, query, read_json, signed_in
 
 # Codex ships its CLI inside the desktop app when it is not on PATH.
 CODEX_APPS = ("/Applications/ChatGPT.app", "/Applications/Codex.app")
@@ -64,6 +64,106 @@ def ask(number, method, params):
 ask(0, "initialize", dict(clientInfo=dict(name="ds", version="1")))
 send(1, json.dumps(dict(method="initialized")).encode())
 sys.exit("error" in ask(1, "thread/name/set", dict(threadId=thread, name=name)))
+'''
+
+
+# Run on a server (argv: Codex folders there, "default" for the default one). An app closed while
+# its network was away leaves its connection behind, and the Codex it was attached to keeps the
+# app's threads open for it. Ends the app connections of those folders that have heard nothing
+# from their app for five minutes (a live app is heard from every few seconds); prints how many.
+REAP = '''import os, re, subprocess, sys
+root = os.path.expanduser("~")
+heard = subprocess.run(["ss", "-tnio"], capture_output=True, text=True).stdout
+ended = 0
+
+for pid in filter(str.isdigit, os.listdir("/proc")):
+    try:
+        if os.stat("/proc/" + pid).st_uid != os.getuid() or b"app-server\\0proxy" not in open("/proc/%s/cmdline" % pid, "rb").read():
+            continue
+
+        env = dict(item.split("=", 1) for item in open("/proc/%s/environ" % pid, "rb").read().decode("utf-8", "replace").split("\\0") if "=" in item)
+        home = env.get("CODEX_HOME", root + "/.codex")
+        quiet = re.search(re.escape(":".join(env["SSH_CONNECTION"].split()[:2])) + r"\\s[^\\n]*\\n[^\\n]*lastrcv:(\\d+)", heard)
+
+        if ("default" if home == root + "/.codex" else home.split("/")[-2]) in sys.argv[1:] and quiet and int(quiet.group(1)) > 300000:
+            os.kill(int(pid), 15)
+            ended += 1
+    except (OSError, ValueError, KeyError):
+        pass
+
+print(ended)
+'''
+
+
+# Run on a server (argv: Codex folders there, never the default one). A Codex whose run was cut
+# short (a usage limit) can keep a thread taken with nothing open in it. Restarts the Codex of
+# each folder with Codex's own command (or ends one the app started: the app starts it again),
+# when nothing uses it: no app connection heard from in five minutes, no command running under
+# it, no turn in progress in a log it has open. Prints what it did per folder.
+FREE = '''import os, re, subprocess, sys, time
+root = os.path.expanduser("~")
+heard = subprocess.run(["ss", "-tnio"], capture_output=True, text=True).stdout
+
+for name in sys.argv[1:]:
+    home, server, live, busy = root + "/.codex-profiles/" + name + "/codex", None, 0, 0
+
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            said = open("/proc/%s/cmdline" % pid, "rb").read()
+            env = dict(item.split("=", 1) for item in open("/proc/%s/environ" % pid, "rb").read().decode("utf-8", "replace").split("\\0") if "=" in item)
+
+            if os.stat("/proc/" + pid).st_uid != os.getuid() or b"app-server" not in said or env.get("CODEX_HOME") != home:
+                continue
+
+            if b"app-server\\0proxy" not in said:
+                server = pid if b"--listen" in said else server
+                continue
+
+            quiet = re.search(re.escape(":".join(env["SSH_CONNECTION"].split()[:2])) + r"\\s[^\\n]*\\n[^\\n]*lastrcv:(\\d+)", heard)
+            live += not quiet or int(quiet.group(1)) < 300000
+        except (OSError, ValueError, KeyError):
+            pass
+
+    if not server:
+        print(name, "has no Codex running")
+        continue
+
+    jobs = [pid for pid in subprocess.run(["pgrep", "-P", server], capture_output=True, text=True).stdout.split()
+            if "codex-code-mode" not in subprocess.run(["ps", "-o", "comm=", "-p", pid], capture_output=True, text=True).stdout]
+
+    for fd in os.listdir("/proc/%s/fd" % server):
+        try:
+            path = "/proc/%s/fd/%s" % (server, fd)
+
+            if "rollout-" in os.readlink(path) and time.time() - os.stat(path).st_mtime < 1800:
+                with open(path, "rb") as log:
+                    log.seek(max(0, os.stat(path).st_size - 4000000))
+                    marks = [line[:600] for line in log.read().split(b"\\n") if b"task_started" in line[:600] or b"task_complete" in line[:600] or b"turn_aborted" in line[:600]]
+
+                busy += bool(marks) and b"task_started" in marks[-1]
+        except OSError:
+            pass
+
+    if live or jobs or busy:
+        print(name, "is in use: %d app connection(s), %d command(s), %d turn(s) in progress" % (live, len(jobs), busy))
+        continue
+
+    done = subprocess.run([os.readlink("/proc/%s/exe" % server), "app-server", "daemon", "restart"], env=dict(os.environ, CODEX_HOME=home),
+                          capture_output=True, text=True, timeout=90)
+
+    # One the app started itself is not Codex's to restart: it is ended, and the app starts it again when it connects.
+    if done.returncode and "not managed" in done.stderr + done.stdout:
+        os.kill(int(server), 15)
+
+        for _ in range(50):
+            if not os.path.exists("/proc/" + server):
+                break
+
+            time.sleep(0.2)
+
+        print(name, "stopped" if not os.path.exists("/proc/" + server) else "did not stop")
+    else:
+        print(name, "restarted" if done.returncode == 0 else "could not be restarted: " + (done.stderr or done.stdout).strip()[-120:])
 '''
 
 
@@ -200,6 +300,58 @@ def claude_app(conf, url=""):
             "--args", f"--user-data-dir={data}"] if app else None
 
 
+# An account's app copy started from the Dock or by its own updater comes up without its profile,
+# as the default account. Given a copy that has just started (its bundle and process id, from
+# the login agent bin/ds-seat.swift): one that is not on its profile is closed and started again
+# on it. One that is already gone made way for the default profile's app, and the profile's own
+# is started unless it is running. Only a copy in its first half minute is touched, never a window
+# that has been in use, and at most once in ten seconds per copy. True when it started one.
+def reseat(app, pid):
+
+    folder = next((Path(os.path.expanduser(key)) for key, spec in read_json(HOME / ".config/ds/apps.json").items()
+                   if isinstance(spec, dict) and os.path.expanduser(spec.get("app") or "") == app.rstrip("/")), None)
+
+    if not folder or folder in (HOME / ".codex", HOME / ".claude"):
+        return False
+
+    data = f"--user-data-dir={folder.parent / ('app-data' if folder.name == 'codex' else 'desktop')}"
+    ps = lambda *what: subprocess.run(["ps", *what], capture_output=True, text=True).stdout
+    said = ps("-o", "args=", "-p", str(pid)).strip()
+    age = ps("-o", "etime=", "-p", str(pid)).strip()
+    stamp = PROBE / "seat" / folder.parent.name
+
+    if said and not re.fullmatch(r"0?0:[0-2]\d", age):
+        return False
+
+    if data in said or (not said and any(line.startswith(app.rstrip("/") + "/Contents/MacOS/") and data in line for line in ps("-axww", "-o", "args=").splitlines())):
+        return False
+
+    if stamp.exists() and time.time() - stamp.stat().st_mtime < 10:
+        return False
+
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.touch()
+
+    with contextlib.suppress(OSError):
+        os.kill(pid, signal.SIGTERM)
+
+    for _ in range(30):
+        if not ps("-o", "pid=", "-p", str(pid)).strip():
+            break
+
+        time.sleep(0.1)
+    else:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+
+    go = codex_app(folder) if folder.name == "codex" else claude_app(str(folder))
+
+    with open(PROBE / "seat.log", "a") as log:
+        log.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {app} started without its profile ({'closed' if said else 'already gone'}): started on {folder.parent.name}\n")
+
+    return bool(go) and subprocess.run(go, capture_output=True).returncode == 0
+
+
 # The Codex profiles signed in as one account.
 def holders(label, name): return [root for _, root in profiles() if signed_in(root) and name(signed_in(root)) == label]
 
@@ -255,7 +407,13 @@ def seat(row, label, name, only=None):
         if not source:
             return "the session log is missing"
 
-        goal = target / source.relative_to(newest[1])
+        # The same place under the target profile, wherever the log's own profile folder is.
+        place = next((at for at, part in enumerate(source.parts) if part in ("sessions", "archived_sessions")), None)
+
+        if place is None:
+            return "the session log is in an unexpected place"
+
+        goal = target.joinpath(*source.parts[place:])
 
         try:
             if goal.exists():
@@ -319,20 +477,50 @@ def behind(row, label):
 
 
 # Codex lets one process write a thread, so another account's Codex that has a server thread open
-# keeps a new one out: it has to be closed there first. Gives (why not, warning). A folder that
-# keeps its locks apart (see ASK) is not kept out, and both would write the thread.
+# keeps a new one out: it has to be closed there first. Gives (why not, warning, a step to take
+# first). A folder that keeps its locks apart (see ASK) is not kept out, and both would write the
+# thread. A Codex that holds it with nothing going on there (no app heard from, no command, no
+# turn) is restarted to let go (see FREE), asked twice; the default one is left alone.
 def taken(row, label):
 
     server, folder = alias(row["host"])
-    others = " and ".join(one for one in row.get("held") or [] if one != label)
+    said, others = heard(server), " and ".join(one for one in row.get("held") or [] if one != label)
 
     if not others or label in (row.get("held") or []):
-        return "", ""
+        return "", "", None
 
-    if folder in (heard(server).get("loose") or []):
-        return "", f"the Codex of {others} on {server} has this thread open too, and nothing keeps {label}'s out: both would write it"
+    if folder in (said.get("loose") or []):
+        return "", f"the Codex of {others} on {server} has this thread open too, and nothing keeps {label}'s out: both would write it", None
 
-    return f"open in the Codex of {others} on {server}: close it there first (it lets go about a minute later)", ""
+    keepers = [name for name, ids in (said.get("holds") or {}).items() if row["id"] in ids]
+    idle = all(name and not (said.get("live") or {}).get(name) and not (said.get("jobs") or {}).get(name) for name in keepers)
+
+    if keepers and idle and row["state"] != "busy":
+        return "", f"the Codex of {others} on {server} holds this thread with nothing going on there: this restarts it to let go", dict(
+            argv=[*SSH, server, "python3", "-", *keepers], input=FREE, wait=120)
+
+    return f"open in the Codex of {others} on {server}: close it there first (it lets go about a minute later)", "", None
+
+
+# What keeps a thread taken may be such a leftover (see REAP): end the dead app connections of the
+# accounts whose Codex holds it, and say so when there were any.
+def swept(row, label, name):
+
+    server, _ = alias(row["host"])
+    others = [one for one in row.get("held") or [] if one != label]
+    folders = [folder or "default" for folder, account in (heard(server).get("homes") or {}).items() if name(account) in others]
+    ended = 0
+
+    with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+        ended = int(subprocess.run([*SSH, server, "python3", "-", *folders], input=REAP, capture_output=True, text=True, timeout=20).stdout.strip() or 0) if folders else 0
+
+    return (f"ended {ended} dead app connection{'s' * (ended > 1)} of {' and '.join(others)} on {server}: "
+            "it lets go in about a minute, then try again") if ended else ""
+
+
+# A session on another machine is reached over SSH only when that machine is an SSH host: a Codex
+# thread in one of the app's own remote environments opens in the app and nowhere else.
+def reachable(row): return row["host"] == LOCAL or row["agent"] == "Claude" or str(row.get("link")).startswith("remote-ssh")
 
 
 # Where a session can open as one account. Its own account: anywhere but where it is now. A Codex
@@ -340,6 +528,9 @@ def taken(row, label):
 # account is signed in there), and on this machine to VS Code for the account VS Code runs as.
 # Anything else starts as a new CLI session from a note.
 def places(row, kind, label, name):
+
+    if not reachable(row):
+        return ["App"] if kind == row["agent"] and label == member(row) and row["via"] != "App" else []
 
     if kind == row["agent"] and label == member(row):
         return [way for way in ("App", "CLI", "VS Code") if way != row["via"] and (way != "App" or kind == "Codex" or row.get("app"))]
@@ -396,6 +587,10 @@ def named(row):
 # Codex folder of that account on the server, which shares the session logs of the others.
 def far_transfer(row, label, name, way):
 
+    # A server nobody has asked lately (no thread used there this week) is asked now.
+    if not heard(row["host"]).get("homes") and reachable(row):
+        far_poll([row["host"]])
+
     host = door(row, label, name)
 
     if not host:
@@ -405,22 +600,25 @@ def far_transfer(row, label, name, way):
         return "a turn is still running; another account can take it when it finishes"
 
     row = dict(row, host=host)
-    block, warn = taken(row, label)
+    block, warn, free = taken(row, label)
 
-    if block:
-        return block
+    # Dead app connections go first: without them a Codex lets go by itself.
+    ended = swept(row, label, name) if block or free else ""
+
+    if ended or block:
+        return ended or block
 
     if way == "CLI":
         go = f"cd {shlex.quote(row['cwd'])} && " if row["cwd"] else ""
 
         return dict(argv=["ssh", "-t", host, f'{go}exec "$SHELL" -lic {shlex.quote(shlex.join(["codex", "resume", row["id"]]))}'],
-                    cwd=None, env={}, warn=warn or behind(row, label), first=named(row))
+                    cwd=None, env={}, warn=warn or behind(row, label), first=[step for step in (free, named(row)) if step])
 
     # The app is the one signed in as that account on this machine; none yet means a sign-in window first.
     home = next(iter(holders(label, name)), None)
 
     return home and dict(go=codex_app(home, link(row)), where=f"the Codex app as {label}" + reach(home, row), warn=warn or behind(row, label),
-                         first=named(row))
+                         first=[step for step in (free, named(row)) if step])
 
 
 # Hand a session to the other agent, or to another account, as a new session: ds_handoff.py
@@ -433,6 +631,9 @@ def handoff(row, kind, home):
     ask = (f'Read ~/.cache/ds/handoff/{row["id"]}.md (in the home folder): it is the transcript of the {row["agent"]} session '
            f'"{row["title"]}", which is being handed over to you. Reply with a short summary of where the work stands and '
            "what was about to happen next, then wait for the user. Change nothing until asked.")
+
+    if not reachable(row):
+        return "this session lives in the app's own remote environment: it opens only in the app"
 
     if row["host"] != LOCAL:
         go = f"cd {shlex.quote(row['cwd'])} && " if row["cwd"] else ""
