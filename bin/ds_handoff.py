@@ -31,7 +31,14 @@ def talk(agent, path):
 
     found, cwd = [], ""
 
+    # Most of a long Codex log is tool calls and their output: there only the lines that can hold a
+    # message or the folder are parsed (a Claude Code log keeps no fixed order of fields).
+    keys = ('"type":"message"', '"session_meta"', '"turn_context"')
+
     for line in lines(path):
+        if agent == "codex" and not any(key in line[:400] for key in keys):
+            continue
+
         try:
             one = json.loads(line)
         except ValueError:
